@@ -24,6 +24,7 @@ import curses
 import fcntl
 import glob
 import json
+import locale
 import os
 import struct
 import sys
@@ -31,7 +32,19 @@ import threading
 import time
 
 AMD = "0x1002"
-GLYPHS = " .:-=+*#%@"
+# 0..100% in nine steps: bars where the terminal takes UTF-8.
+BARS = " \u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
+ASCII = " .:-=+*#@"
+GLYPHS = ASCII
+# Each step's curses attribute; colours once ui() has set them up.
+LEVEL_ATTR = [0] * len(ASCII)
+COLORS_256 = [240, 25, 31, 37, 71, 142, 178, 208, 196]
+# Or a grey per share, black (never) to white (always), on 256 colours:
+# 232..255, each a pair with that background.
+GREY_ATTR = []
+GREY_PAIR0 = 16
+COLORS_8 = ["BLUE", "BLUE", "CYAN", "GREEN", "GREEN", "YELLOW", "YELLOW",
+            "RED", "RED"]
 
 # GRBM_STATUS (gc 10.3 and 11 alike), bit: name
 GRBM_STATUS_BITS = {31: "GUI", 29: "CP", 22: "SPI", 14: "TA", 30: "CB",
@@ -491,8 +504,64 @@ def fmt(v, unit="", none="-"):
     return none if v is None else f"{v}{unit}"
 
 
+def level(x):
+    return min(len(GLYPHS) - 1, max(0, int(x * (len(GLYPHS) - 1) + 0.5)))
+
+
 def glyph(x):
-    return GLYPHS[min(len(GLYPHS) - 1, max(0, int(x * (len(GLYPHS) - 1) + 0.5)))]
+    return GLYPHS[level(x)]
+
+
+def cell(x):
+    """A share's cell: a grey from black to white, or a glyph in colour."""
+    if GREY_ATTR:
+        n = min(len(GREY_ATTR) - 1, max(0, int(x * (len(GREY_ATTR) - 1) + 0.5)))
+        return " ", GREY_ATTR[n]
+    n = level(x)
+    return GLYPHS[n], LEVEL_ATTR[n]
+
+
+def scale():
+    """The legend, 0% to 100%."""
+    steps = 12 if GREY_ATTR else len(GLYPHS)
+    return [("0% ", 0)] + [cell(i / (steps - 1)) for i in range(steps)] + \
+        [(" 100%", 0)]
+
+
+def init_grey():
+    if not curses.has_colors() or curses.COLORS < 256 or \
+       curses.COLOR_PAIRS < GREY_PAIR0 + 24:
+        return
+    for i in range(24):
+        curses.init_pair(GREY_PAIR0 + i, 232 if i > 12 else 255, 232 + i)
+        GREY_ATTR.append(curses.color_pair(GREY_PAIR0 + i))
+
+
+def use_bars():
+    global GLYPHS
+    locale.setlocale(locale.LC_ALL, "")
+    if "utf" in (locale.getpreferredencoding(False) or "").lower():
+        GLYPHS = BARS
+
+
+def init_colors():
+    if not curses.has_colors():
+        return
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+    for i in range(len(GLYPHS)):
+        if curses.COLORS >= 256:
+            fg = COLORS_256[i]
+        else:
+            fg = getattr(curses, "COLOR_" + COLORS_8[i])
+        curses.init_pair(i + 1, fg, bg)
+        LEVEL_ATTR[i] = curses.color_pair(i + 1) | \
+            (curses.A_BOLD if i >= len(GLYPHS) - 3 else 0) | \
+            (curses.A_DIM if i == 0 else 0)
 
 
 VIEWS = ["occ", "lanes", "memw", "barrier"]
@@ -511,6 +580,18 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         nonlocal y
         if y < H - 1:
             scr.addnstr(y, 0, text, W - 1, attr)
+        y += 1
+
+    def put_cells(parts):
+        """A line of (text, attr) pieces."""
+        nonlocal y
+        x = 0
+        if y < H - 1:
+            for text, attr in parts:
+                if x >= W - 1:
+                    break
+                scr.addnstr(y, x, text, W - 1 - x, attr)
+                x += len(text)
         y += 1
 
     put(f"knod-top  {dev.card} {dev.bdf}  gfx{dev.gfx}  "
@@ -558,8 +639,8 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
     y += 1
 
     if w:
-        put(f"per SIMD, {VIEW_NAMES[view]}:  '{GLYPHS}' = 0..100%, "
-            "'--' harvested  (v cycles)", curses.A_UNDERLINE)
+        put_cells([(f"per SIMD, {VIEW_NAMES[view]}  ", curses.A_UNDERLINE)] +
+                  scale() + [("   '--' harvested, v cycles", 0)])
         vals = w[view]
         absent = " " + "-" * dev.simd_per_wgp + " "
         for se in range(dev.num_se):
@@ -567,22 +648,30 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                 put(f" SE{se}     harvested")
                 continue
             for sa in range(dev.sa_per_se):
-                cells = []
+                parts = [(f" SE{se} SA{sa} ", 0)]
                 for wgp in range(dev.wgp_per_sa):
                     if not dev.present(se, sa, wgp):
-                        cells.append(absent)
+                        parts.append((absent + " ", curses.A_DIM))
                         continue
                     i = samp.waves.idx(se, sa, wgp, 0)
-                    cells.append("[" + "".join(
-                        glyph(vals[i + k]) for k in range(dev.simd_per_wgp)) + "]")
-                put(f" SE{se} SA{sa} " + " ".join(cells))
+                    parts.append(("[", 0))
+                    parts += [cell(vals[i + k])
+                              for k in range(dev.simd_per_wgp)]
+                    parts.append(("] ", 0))
+                put_cells(parts)
         y += 1
         hist = w["lane_hist"]
-        put("lane on share (all waves), lanes 0..31 / 32..63:", curses.A_UNDERLINE)
-        put(" " + "".join(glyph(v) for v in hist[:32]) +
-            f"   min {100 * min(hist[:32]):.0f}% max {100 * max(hist[:32]):.0f}%")
+        put("lane on share: of all resident waves, those with the lane in "
+            "EXEC", curses.A_UNDERLINE)
+        put_cells([("  0-31 ", 0)] + [cell(v) for v in hist[:32]] +
+                  [(f"   min {100 * min(hist[:32]):.0f}% "
+                    f"max {100 * max(hist[:32]):.0f}%", 0)])
         if w["wave64_share"]:
-            put(" " + "".join(glyph(v) for v in hist[32:]))
+            put_cells([(" 32-63 ", 0)] + [cell(v) for v in hist[32:]] +
+                      [(f"   min {100 * min(hist[32:]):.0f}% "
+                        f"max {100 * max(hist[32:]):.0f}%", 0)])
+        put("        " + "".join(f"{i:<8d}" for i in range(0, 32, 8)),
+            curses.A_DIM)
         y += 1
         put("waves by owner:  vmid me pipe queue  waves", curses.A_UNDERLINE)
         for (vmid, me, pipe, q), n in w["owners"][:max(0, H - y - 1)]:
@@ -592,6 +681,12 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
 
 def ui(scr, dev, samp, args):
     curses.curs_set(0)
+    if not args.mono:
+        init_colors()
+        if not args.ascii and not args.bars:
+            init_grey()
+    if not args.ascii:
+        use_bars()
     scr.nodelay(True)
     interval, view, paused = args.interval, "occ", False
     w = g = None
@@ -642,6 +737,12 @@ def main():
     ap.add_argument("--no-grbm", action="store_true")
     ap.add_argument("--keep-gfxoff", action="store_true",
                     help="leave GFXOFF as it is (reads may see zeros)")
+    ap.add_argument("--mono", action="store_true",
+                    help="no colours")
+    ap.add_argument("--bars", action="store_true",
+                    help="coloured bars instead of greys")
+    ap.add_argument("--ascii", action="store_true",
+                    help="ASCII steps instead of bars")
     ap.add_argument("--json", action="store_true",
                     help="print a window's numbers as JSON lines")
     ap.add_argument("-n", "--count", type=int, default=0,

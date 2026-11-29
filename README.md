@@ -19,6 +19,10 @@ The tool needs root, because it reads debugfs. gfx10 and later are supported (RD
 
 All numbers are shares of samples within a window (`-i`, 1 s by default), not hardware counters. A share is as fine as the number of samples taken. The status line shows how many scans and GRBM reads a window had.
 
+## Reading it
+
+Every share is drawn as a grey, from black (never) to white (always). An SIMD cell is white when all its wave slots are full in the occupancy view. A lane is white when every resident wave has that lane in EXEC. On a terminal without 256 colours, coloured bars `▁▂▃▄▅▆▇█` are used instead. `--bars` asks for the bars, `--ascii` for plain ASCII steps, `--mono` for no colour at all.
+
 ## Keys
 
 `q` quit · `v` per-SIMD view (occupancy, lanes, memory wait, barrier) · `+`/`-` window length · `p` pause
