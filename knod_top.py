@@ -317,7 +317,9 @@ class Waves:
         self.waves = [0] * n
         self.lanes = [0] * n
         self.width = [0] * n
-        self.memw = [0] * n
+        self.infl = [0] * n
+        self.stall = [0] * n
+        self.held = [0] * n
         self.barrier = [0] * n
         self.lane_hist = [0] * 64
         self.lane_waves = [0, 0]
@@ -345,15 +347,35 @@ class Waves:
                                   (w << 31)
                             try:
                                 b = os.pread(self.fd, 64, pos)
+                                live = self._one(b, seen)
+                                if live:
+                                    self._again(live, os.pread(self.fd, 64,
+                                                               pos))
                             except OSError as e:
                                 self.err = str(e)
                                 self.fd = None
                                 return
-                            self._one(b, seen)
         self.scans += 1
         self.scan_s += time.monotonic() - t0
 
+    def _again(self, live, b):
+        """The same wave read again at once: a PC that has not moved is a
+        wave stalled, on memory if it has some outstanding, else held - in
+        s_sleep, a barrier or one long instruction."""
+        i, pc, busy = live
+        if len(b) < 16:
+            return
+        f = struct.unpack_from("<4I", b, 0)
+        if not (f[1] >> 16) & 1 or (f[2] | f[3] << 32) != pc:
+            return
+        if busy:
+            self.stall[i] += 1
+        else:
+            self.held[i] += 1
+
     def _one(self, b, seen):
+        """A wave slot's read: folded in if a wave is there.  Returns where
+        it went, its PC and whether it has memory outstanding."""
         if len(b) < 52:
             return
         f = struct.unpack_from("<16I", b, 0)
@@ -391,7 +413,8 @@ class Waves:
         self.waves[i] += 1
         self.lanes[i] += popcount(ex)
         self.width[i] += width
-        self.memw[i] += 1 if (vm or lgkm) else 0
+        busy = bool(vm or lgkm or (ib >> 26) & 0x3f)
+        self.infl[i] += busy
         self.barrier[i] += (status >> 12) & 1
         self.lane_waves[wave64] += 1
         for lane in range(width):
@@ -400,6 +423,7 @@ class Waves:
         owner = ((hw2 >> 24) & 0xf, (hw2 >> 8) & 3, (hw2 >> 4) & 3, hw2 & 0xf)
         self.owners[owner] = self.owners.get(owner, 0) + 1
         self.vgprs += vgpr
+        return i, f[2] | f[3] << 32, busy
 
     def take(self):
         d = self.dev
@@ -410,7 +434,11 @@ class Waves:
                "occ": [self.waves[i] / s / self.slots for i in range(n)],
                "lanes": [self.lanes[i] / self.width[i] if self.width[i]
                          else 0.0 for i in range(n)],
-               "memw": [self.memw[i] / self.waves[i] if self.waves[i]
+               "infl": [self.infl[i] / self.waves[i] if self.waves[i]
+                        else 0.0 for i in range(n)],
+               "stall": [self.stall[i] / self.waves[i] if self.waves[i]
+                         else 0.0 for i in range(n)],
+               "held": [self.held[i] / self.waves[i] if self.waves[i]
                         else 0.0 for i in range(n)],
                "barrier": [self.barrier[i] / self.waves[i] if self.waves[i]
                            else 0.0 for i in range(n)],
@@ -452,8 +480,12 @@ def summarise(dev, w, g, m):
                "occ": 100 * sum(occ) / max(1, nsimd),
                "lanes": 100 * sum(a * l for a, l in
                                   zip(avg, w["lanes"][sl])) / tot if w else 0,
-               "memw": 100 * sum(a * x for a, x in
-                                 zip(avg, w["memw"][sl])) / tot if w else 0,
+               "infl": 100 * sum(a * x for a, x in
+                                 zip(avg, w["infl"][sl])) / tot if w else 0,
+               "stall": 100 * sum(a * x for a, x in
+                                  zip(avg, w["stall"][sl])) / tot if w else 0,
+               "held": 100 * sum(a * x for a, x in
+                                 zip(avg, w["held"][sl])) / tot if w else 0,
                "simds_used": sum(1 for a in avg if a > 0)}
         if g and s < len(g["se"]):
             row.update(g["se"][s])
@@ -578,10 +610,12 @@ class Paint:
 PAINT = Paint()
 
 
-VIEWS = ["occ", "lanes", "memw", "barrier"]
+VIEWS = ["occ", "lanes", "stall", "held", "infl", "barrier"]
 VIEW_NAMES = {"occ": "occupancy (waves / slots)",
               "lanes": "lanes on (EXEC) of resident waves",
-              "memw": "waves waiting on memory (vm/lgkm cnt > 0)",
+              "stall": "waves stalled on memory (PC still, cnt > 0)",
+              "held": "waves held (PC still, nothing outstanding)",
+              "infl": "waves with memory in flight (vm/lgkm/vs cnt > 0)",
               "barrier": "waves in a barrier"}
 
 
@@ -640,7 +674,7 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
     y += 1
 
     s = summarise(dev, w, g, m)
-    put(" SE  occ%  lanes%  memw%  SIMDs  " +
+    put(" SE  occ%  lanes%  stall%  held%  infl%  SIMDs  " +
         "  ".join(f"{k:>4}" for k in GRBM_SE_BITS.values()), curses.A_UNDERLINE)
     for i, row in enumerate(s["se"]):
         if not row["present"]:
@@ -649,7 +683,8 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         busy = "  ".join(f"{row.get(k, 0):4.0f}" if k in row else "   -"
                          for k in GRBM_SE_BITS.values())
         put(f" {i:2d}  {row['occ']:4.0f}  {row['lanes']:6.0f}  "
-            f"{row['memw']:5.0f}  {row['simds_used']:5d}  {busy}")
+            f"{row['stall']:6.0f}  {row['held']:5.0f}  {row['infl']:5.0f}  "
+            f"{row['simds_used']:5d}  {busy}")
     y += 1
 
     if w:
