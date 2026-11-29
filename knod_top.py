@@ -6,7 +6,7 @@ Three sources, none of which needs ROCm:
 
   waves   debugfs amdgpu_wave: every wave slot of every SIMD, sampled over
           and over.  Each SIMD's occupancy, the share of its waves' lanes
-          EXEC has on, how many of them wait on memory or a barrier; each
+          EXEC has on, how many are stalled, held or in a barrier; each
           lane's share; which VMID and queue the waves belong to.
   grbm    debugfs amdgpu_regs: GRBM_STATUS, _STATUS2 and _STATUS_SE<n>
           sampled fast, for each block's busy share, the whole GPU and each
@@ -15,7 +15,7 @@ Three sources, none of which needs ROCm:
           activity, clocks, power, temperatures, VRAM in use.
 
 Run as root on the machine with the GPU.  Keys: q quit, v the per-SIMD
-view (occupancy, lanes, memory wait, barrier), +/- the interval, p pause.
+view, c colours, a auto scale, +/- the interval, p pause.
 """
 
 import argparse
