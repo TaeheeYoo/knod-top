@@ -486,6 +486,9 @@ def summarise(dev, w, g, m):
                                   zip(avg, w["stall"][sl])) / tot if w else 0,
                "held": 100 * sum(a * x for a, x in
                                  zip(avg, w["held"][sl])) / tot if w else 0,
+               "barrier": 100 * sum(a * x for a, x in
+                                    zip(avg, w["barrier"][sl])) / tot
+               if w else 0,
                "simds_used": sum(1 for a in avg if a > 0)}
         if g and s < len(g["se"]):
             row.update(g["se"][s])
@@ -674,7 +677,7 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
     y += 1
 
     s = summarise(dev, w, g, m)
-    put(" SE  occ%  lanes%  stall%  held%  infl%  SIMDs  " +
+    put(" SE  occ%  lanes%  stall%  held%  barr%  infl%  SIMDs  " +
         "  ".join(f"{k:>4}" for k in GRBM_SE_BITS.values()), curses.A_UNDERLINE)
     for i, row in enumerate(s["se"]):
         if not row["present"]:
@@ -683,7 +686,8 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         busy = "  ".join(f"{row.get(k, 0):4.0f}" if k in row else "   -"
                          for k in GRBM_SE_BITS.values())
         put(f" {i:2d}  {row['occ']:4.0f}  {row['lanes']:6.0f}  "
-            f"{row['stall']:6.0f}  {row['held']:5.0f}  {row['infl']:5.0f}  "
+            f"{row['stall']:6.0f}  {row['held']:5.0f}  {row['barrier']:5.0f}  "
+            f"{row['infl']:5.0f}  "
             f"{row['simds_used']:5d}  {busy}")
     y += 1
 
