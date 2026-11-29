@@ -19,7 +19,9 @@ view (occupancy, lanes, memory wait, barrier), +/- the interval, p pause.
 """
 
 import argparse
+import ctypes
 import curses
+import fcntl
 import glob
 import json
 import os
@@ -41,6 +43,13 @@ GRBM_SE_BITS = {27: "SPI", 25: "TA", 4: "TCP", 26: "SX", 21: "RMI",
 REG_GRBM_STATUS = 0x0da4
 REG_GRBM_STATUS2 = 0x0da2
 REG_GRBM_SE = [0x0da5, 0x0da6, 0x0dae, 0x0daf, 0x0db0, 0x0db1]
+
+# DRM_IOCTL_AMDGPU_INFO and AMDGPU_INFO_DEV_INFO's struct drm_amdgpu_info_device
+DRM_IOCTL_AMDGPU_INFO = 0x40206445
+AMDGPU_INFO_DEV_INFO = 0x16
+DEV_INFO_SIZE = 440
+DEV_INFO_CU_ACTIVE = 48
+DEV_INFO_CU_BITMAP = 56
 
 
 def rd(path, default=None):
@@ -85,6 +94,45 @@ class Device:
         self.cu_count = int(t.get("simd_count", 0)) // max(1, self.simd_per_cu)
         if self.gfx < 100000:
             sys.exit(f"knod-top: gfx{self.gfx} - only gfx10 and later")
+        self.cu_active, self.cu_mask = self._cu_masks()
+
+    def _cu_masks(self):
+        """Each SA's active CUs, from AMDGPU_INFO_DEV_INFO: None for all.
+
+        cu_bitmap is 4x4; gfx11 puts SE 4..7 in its last two columns.
+        """
+        nodes = glob.glob(self.sys + "/drm/renderD*")
+        if not nodes:
+            return None, None
+        out = ctypes.create_string_buffer(DEV_INFO_SIZE)
+        req = struct.pack("<QII16x", ctypes.addressof(out), DEV_INFO_SIZE,
+                          AMDGPU_INFO_DEV_INFO)
+        try:
+            fd = os.open("/dev/dri/" + os.path.basename(nodes[0]), os.O_RDWR)
+            try:
+                fcntl.ioctl(fd, DRM_IOCTL_AMDGPU_INFO, req)
+            finally:
+                os.close(fd)
+        except OSError:
+            return None, None
+        raw = out.raw
+        bm = struct.unpack_from("<16I", raw, DEV_INFO_CU_BITMAP)
+        masks = {}
+        for se in range(self.num_se):
+            for sa in range(self.sa_per_se):
+                row, col = se % 4, sa + (se // 4) * 2
+                masks[se, sa] = bm[row * 4 + col] if col < 4 else 0
+        return struct.unpack_from("<I", raw, DEV_INFO_CU_ACTIVE)[0], masks
+
+    def present(self, se, sa, wgp):
+        """Whether WGP @wgp of SE @se, SA @sa is there, not harvested."""
+        if self.cu_mask is None:
+            return True
+        return (self.cu_mask.get((se, sa), 0) >> (2 * wgp)) & 3 != 0
+
+    def se_present(self, se):
+        return any(self.present(se, sa, w) for sa in range(self.sa_per_se)
+                   for w in range(self.wgp_per_sa))
 
     def _debugfs(self):
         for d in glob.glob("/sys/kernel/debug/dri/*/"):
@@ -363,11 +411,13 @@ class Waves:
         out["vgprs"] = self.vgprs / tw if tw else 0.0
         simd_busy = [w > 0 for w in out["avg_waves"]]
         out["simds_used"] = sum(simd_busy)
-        out["simds"] = n
         per_wgp = d.simd_per_wgp
+        present = [d.present(se, sa, w) for se in range(d.num_se)
+                   for sa in range(d.sa_per_se) for w in range(d.wgp_per_sa)]
+        out["wgps"] = sum(present)
+        out["simds"] = out["wgps"] * per_wgp
         out["wgps_used"] = sum(any(simd_busy[j:j + per_wgp])
                                for j in range(0, n, per_wgp))
-        out["wgps"] = n // per_wgp
         self.reset()
         return out
 
@@ -382,7 +432,11 @@ def summarise(dev, w, g, m):
         occ = w["occ"][sl] if w else []
         avg = w["avg_waves"][sl] if w else []
         tot = sum(avg) or 1
-        row = {"occ": 100 * sum(occ) / max(1, len(occ)),
+        nsimd = d.simd_per_wgp * sum(d.present(s, sa, x)
+                                     for sa in range(d.sa_per_se)
+                                     for x in range(d.wgp_per_sa))
+        row = {"present": nsimd > 0,
+               "occ": 100 * sum(occ) / max(1, nsimd),
                "lanes": 100 * sum(a * l for a, l in
                                   zip(avg, w["lanes"][sl])) / tot if w else 0,
                "memw": 100 * sum(a * x for a, x in
@@ -461,7 +515,8 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
 
     put(f"knod-top  {dev.card} {dev.bdf}  gfx{dev.gfx}  "
         f"{dev.num_se} SE x {dev.sa_per_se} SA x {dev.wgp_per_sa} WGP x "
-        f"{dev.simd_per_wgp} SIMD, {dev.max_waves} waves/SIMD  "
+        f"{dev.simd_per_wgp} SIMD, {dev.max_waves} waves/SIMD, "
+        f"{fmt(dev.cu_active)} CU active  "
         f"[{interval:.1f}s{' paused' if paused else ''}]", curses.A_BOLD)
     vram = m.get("vram")
     put(f"SMU {m.get('metrics', '-')}: gfx {fmt(m.get('gfx_act'), '%')}  "
@@ -493,6 +548,9 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
     put(" SE  occ%  lanes%  memw%  SIMDs  " +
         "  ".join(f"{k:>4}" for k in GRBM_SE_BITS.values()), curses.A_UNDERLINE)
     for i, row in enumerate(s["se"]):
+        if not row["present"]:
+            put(f" {i:2d}  harvested")
+            continue
         busy = "  ".join(f"{row.get(k, 0):4.0f}" if k in row else "   -"
                          for k in GRBM_SE_BITS.values())
         put(f" {i:2d}  {row['occ']:4.0f}  {row['lanes']:6.0f}  "
@@ -500,13 +558,20 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
     y += 1
 
     if w:
-        put(f"per SIMD, {VIEW_NAMES[view]}:  '{GLYPHS}' = 0..100%  "
-            "(v cycles)", curses.A_UNDERLINE)
+        put(f"per SIMD, {VIEW_NAMES[view]}:  '{GLYPHS}' = 0..100%, "
+            "'--' harvested  (v cycles)", curses.A_UNDERLINE)
         vals = w[view]
+        absent = " " + "-" * dev.simd_per_wgp + " "
         for se in range(dev.num_se):
+            if not dev.se_present(se):
+                put(f" SE{se}     harvested")
+                continue
             for sa in range(dev.sa_per_se):
                 cells = []
                 for wgp in range(dev.wgp_per_sa):
+                    if not dev.present(se, sa, wgp):
+                        cells.append(absent)
+                        continue
                     i = samp.waves.idx(se, sa, wgp, 0)
                     cells.append("[" + "".join(
                         glyph(vals[i + k]) for k in range(dev.simd_per_wgp)) + "]")

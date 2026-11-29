@@ -26,5 +26,6 @@ All numbers are shares of samples within a window (`-i`, 1 s by default), not ha
 ## Notes
 
 - While running, knod-top writes 0 to `amdgpu_gfxoff`, so that register reads see a powered GFX block. It restores the setting on exit. `--keep-gfxoff` leaves GFXOFF alone.
+- Which SEs and WGPs a part has, and which are harvested (shown as `harvested` and `----`), comes from the `AMDGPU_INFO_DEV_INFO` CU bitmap on the card's render node. Without it, every slot the KFD topology allows is drawn.
 - A full wave scan reads every slot through the kernel, about 2–3 thousand reads on a large part. `--max-waves N` reads only the first N slots of each SIMD.
 - "Lanes on" counts EXEC bits of resident waves. A wave that is waiting still has its lanes on; read it together with "memw".
