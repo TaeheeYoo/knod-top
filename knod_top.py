@@ -340,6 +340,8 @@ class Waves:
         for se in range(d.num_se):
             for sa in range(d.sa_per_se):
                 for wgp in range(d.wgp_per_sa):
+                    if not d.present(se, sa, wgp):
+                        continue
                     for simd in range(d.simd_per_wgp):
                         inst = (wgp << 2) | simd
                         for w in range(self.slots):
@@ -404,7 +406,8 @@ class Waves:
             return
         seen.add(key)
         d = self.dev
-        if se >= d.num_se or sa >= d.sa_per_se or wgp >= d.wgp_per_sa:
+        if se >= d.num_se or sa >= d.sa_per_se or wgp >= d.wgp_per_sa or \
+           not d.present(se, sa, wgp):
             return
         i = self.idx(se, sa, wgp, simd)
         wave64 = (ib2 >> 11) & 1
