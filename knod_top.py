@@ -32,19 +32,19 @@ import threading
 import time
 
 AMD = "0x1002"
-# 0..100% in nine steps: bars where the terminal takes UTF-8.
+# A share, 0..1, as a cell: a background from a ramp of the 256 colours,
+# or a glyph - bars where the terminal takes UTF-8 - in a colour.
+RAMPS = {
+    "heat": [16, 52, 88, 124, 160, 196, 202, 208, 214, 220, 226, 227, 228,
+             229, 230, 231],
+    "grey": list(range(232, 256)),
+}
 BARS = " \u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
 ASCII = " .:-=+*#@"
-GLYPHS = ASCII
-# Each step's curses attribute; colours once ui() has set them up.
-LEVEL_ATTR = [0] * len(ASCII)
-COLORS_256 = [240, 25, 31, 37, 71, 142, 178, 208, 196]
-# Or a grey per share, black (never) to white (always), on 256 colours:
-# 232..255, each a pair with that background.
-GREY_ATTR = []
-GREY_PAIR0 = 16
-COLORS_8 = ["BLUE", "BLUE", "CYAN", "GREEN", "GREEN", "YELLOW", "YELLOW",
-            "RED", "RED"]
+BAR_COLORS_256 = [240, 25, 31, 37, 71, 142, 178, 208, 196]
+BAR_COLORS_8 = ["BLUE", "BLUE", "CYAN", "GREEN", "GREEN", "YELLOW", "YELLOW",
+                "RED", "RED"]
+CELL = 2
 
 # GRBM_STATUS (gc 10.3 and 11 alike), bit: name
 GRBM_STATUS_BITS = {31: "GUI", 29: "CP", 22: "SPI", 14: "TA", 30: "CB",
@@ -504,64 +504,78 @@ def fmt(v, unit="", none="-"):
     return none if v is None else f"{v}{unit}"
 
 
-def level(x):
-    return min(len(GLYPHS) - 1, max(0, int(x * (len(GLYPHS) - 1) + 0.5)))
+class Paint:
+    """How shares are drawn: c cycles the ways, a stretches the scale to
+    what is on screen."""
 
+    def __init__(self):
+        self.glyphs = ASCII
+        self.bar = [0] * len(ASCII)
+        self.ramp = {}
+        self.modes = ["bars"]
+        self.mode = "bars"
+        self.auto = False
 
-def glyph(x):
-    return GLYPHS[level(x)]
-
-
-def cell(x):
-    """A share's cell: a grey from black to white, or a glyph in colour."""
-    if GREY_ATTR:
-        n = min(len(GREY_ATTR) - 1, max(0, int(x * (len(GREY_ATTR) - 1) + 0.5)))
-        return " ", GREY_ATTR[n]
-    n = level(x)
-    return GLYPHS[n], LEVEL_ATTR[n]
-
-
-def scale():
-    """The legend, 0% to 100%."""
-    steps = 12 if GREY_ATTR else len(GLYPHS)
-    return [("0% ", 0)] + [cell(i / (steps - 1)) for i in range(steps)] + \
-        [(" 100%", 0)]
-
-
-def init_grey():
-    if not curses.has_colors() or curses.COLORS < 256 or \
-       curses.COLOR_PAIRS < GREY_PAIR0 + 24:
-        return
-    for i in range(24):
-        curses.init_pair(GREY_PAIR0 + i, 232 if i > 12 else 255, 232 + i)
-        GREY_ATTR.append(curses.color_pair(GREY_PAIR0 + i))
-
-
-def use_bars():
-    global GLYPHS
-    locale.setlocale(locale.LC_ALL, "")
-    if "utf" in (locale.getpreferredencoding(False) or "").lower():
-        GLYPHS = BARS
-
-
-def init_colors():
-    if not curses.has_colors():
-        return
-    curses.start_color()
-    try:
-        curses.use_default_colors()
-        bg = -1
-    except curses.error:
-        bg = curses.COLOR_BLACK
-    for i in range(len(GLYPHS)):
+    def setup(self, mono=False, style=None):
+        locale.setlocale(locale.LC_ALL, "")
+        if "utf" in (locale.getpreferredencoding(False) or "").lower():
+            self.glyphs = BARS
+        if mono or not curses.has_colors():
+            return
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        pair = 1
+        for i in range(len(self.glyphs)):
+            fg = BAR_COLORS_256[i] if curses.COLORS >= 256 else \
+                getattr(curses, "COLOR_" + BAR_COLORS_8[i])
+            curses.init_pair(pair, fg, bg)
+            self.bar[i] = curses.color_pair(pair) | \
+                (curses.A_BOLD if i >= len(self.glyphs) - 3 else 0)
+            pair += 1
         if curses.COLORS >= 256:
-            fg = COLORS_256[i]
-        else:
-            fg = getattr(curses, "COLOR_" + COLORS_8[i])
-        curses.init_pair(i + 1, fg, bg)
-        LEVEL_ATTR[i] = curses.color_pair(i + 1) | \
-            (curses.A_BOLD if i >= len(GLYPHS) - 3 else 0) | \
-            (curses.A_DIM if i == 0 else 0)
+            for name, ramp in RAMPS.items():
+                if pair + len(ramp) > curses.COLOR_PAIRS:
+                    break
+                self.ramp[name] = []
+                for c in ramp:
+                    curses.init_pair(pair, 0, c)
+                    self.ramp[name].append(curses.color_pair(pair))
+                    pair += 1
+            self.modes = list(self.ramp) + ["bars"]
+        self.mode = style if style in self.modes else self.modes[0]
+
+    def cycle(self):
+        self.mode = self.modes[(self.modes.index(self.mode) + 1) %
+                               len(self.modes)]
+
+    def cell(self, x, lo=0.0, hi=1.0):
+        if self.auto and hi > lo:
+            x = (x - lo) / (hi - lo)
+        x = min(1.0, max(0.0, x))
+        ramp = self.ramp.get(self.mode)
+        if ramp:
+            return " " * CELL, ramp[int(x * (len(ramp) - 1) + 0.5)]
+        n = int(x * (len(self.glyphs) - 1) + 0.5)
+        return self.glyphs[n] * CELL, self.bar[n]
+
+    def span(self, vals):
+        """The scale's ends for these values: 0..1, or theirs with auto."""
+        if not self.auto or not vals:
+            return 0.0, 1.0
+        return min(vals), max(vals)
+
+    def legend(self, lo, hi):
+        steps = 12
+        return [(f"{100 * lo:.0f}% ", 0)] + \
+            [self.cell(lo + (hi - lo) * i / (steps - 1), lo, hi)
+             for i in range(steps)] + [(f" {100 * hi:.0f}%", 0)]
+
+
+PAINT = Paint()
 
 
 VIEWS = ["occ", "lanes", "memw", "barrier"]
@@ -639,10 +653,17 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
     y += 1
 
     if w:
-        put_cells([(f"per SIMD, {VIEW_NAMES[view]}  ", curses.A_UNDERLINE)] +
-                  scale() + [("   '--' harvested, v cycles", 0)])
         vals = w[view]
-        absent = " " + "-" * dev.simd_per_wgp + " "
+        shown = [vals[samp.waves.idx(se, sa, wgp, k)]
+                 for se in range(dev.num_se) for sa in range(dev.sa_per_se)
+                 for wgp in range(dev.wgp_per_sa)
+                 if dev.present(se, sa, wgp) for k in range(dev.simd_per_wgp)]
+        lo, hi = PAINT.span(shown)
+        put_cells([(f"per SIMD, {VIEW_NAMES[view]}  ", curses.A_UNDERLINE)] +
+                  PAINT.legend(lo, hi) +
+                  [(f"   [{PAINT.mode}{', auto' if PAINT.auto else ''}] "
+                    "v view, c colours, a auto scale", 0)])
+        absent = " " + "-" * (CELL * dev.simd_per_wgp) + " "
         for se in range(dev.num_se):
             if not dev.se_present(se):
                 put(f" SE{se}     harvested")
@@ -655,22 +676,23 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                         continue
                     i = samp.waves.idx(se, sa, wgp, 0)
                     parts.append(("[", 0))
-                    parts += [cell(vals[i + k])
+                    parts += [PAINT.cell(vals[i + k], lo, hi)
                               for k in range(dev.simd_per_wgp)]
                     parts.append(("] ", 0))
                 put_cells(parts)
         y += 1
         hist = w["lane_hist"]
-        put("lane on share: of all resident waves, those with the lane in "
-            "EXEC", curses.A_UNDERLINE)
-        put_cells([("  0-31 ", 0)] + [cell(v) for v in hist[:32]] +
-                  [(f"   min {100 * min(hist[:32]):.0f}% "
-                    f"max {100 * max(hist[:32]):.0f}%", 0)])
-        if w["wave64_share"]:
-            put_cells([(" 32-63 ", 0)] + [cell(v) for v in hist[32:]] +
-                      [(f"   min {100 * min(hist[32:]):.0f}% "
-                        f"max {100 * max(hist[32:]):.0f}%", 0)])
-        put("        " + "".join(f"{i:<8d}" for i in range(0, 32, 8)),
+        rows = [hist[:32]] + ([hist[32:]] if w["wave64_share"] else [])
+        lo, hi = PAINT.span([v for r in rows for v in r])
+        put_cells([("lane on share: of all resident waves, those with the "
+                    "lane in EXEC  ", curses.A_UNDERLINE)] +
+                  PAINT.legend(lo, hi))
+        for n, r in enumerate(rows):
+            put_cells([(f" {32 * n:2d}-{32 * n + 31:2d} ", 0)] +
+                      [PAINT.cell(v, lo, hi) for v in r] +
+                      [(f"   min {100 * min(r):.0f}% max {100 * max(r):.0f}%",
+                        0)])
+        put("       " + "".join(f"{i:<{CELL * 8}d}" for i in range(0, 32, 8)),
             curses.A_DIM)
         y += 1
         put("waves by owner:  vmid me pipe queue  waves", curses.A_UNDERLINE)
@@ -681,12 +703,8 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
 
 def ui(scr, dev, samp, args):
     curses.curs_set(0)
-    if not args.mono:
-        init_colors()
-        if not args.ascii and not args.bars:
-            init_grey()
-    if not args.ascii:
-        use_bars()
+    PAINT.setup(args.mono, args.colors)
+    PAINT.auto = args.auto
     scr.nodelay(True)
     interval, view, paused = args.interval, "occ", False
     w = g = None
@@ -711,6 +729,12 @@ def ui(scr, dev, samp, args):
             interval = max(0.25, interval / 2)
         elif c == ord("p"):
             paused = not paused
+        elif c in (ord("c"), ord("a")):
+            if c == ord("c"):
+                PAINT.cycle()
+            else:
+                PAINT.auto = not PAINT.auto
+            draw(scr, dev, samp, w, g, m, view, interval, paused)
         time.sleep(0.05)
 
 
@@ -737,12 +761,11 @@ def main():
     ap.add_argument("--no-grbm", action="store_true")
     ap.add_argument("--keep-gfxoff", action="store_true",
                     help="leave GFXOFF as it is (reads may see zeros)")
-    ap.add_argument("--mono", action="store_true",
-                    help="no colours")
-    ap.add_argument("--bars", action="store_true",
-                    help="coloured bars instead of greys")
-    ap.add_argument("--ascii", action="store_true",
-                    help="ASCII steps instead of bars")
+    ap.add_argument("--colors", choices=["heat", "grey", "bars"],
+                    help="how shares are drawn (heat)")
+    ap.add_argument("--auto", action="store_true",
+                    help="stretch the scale to the values shown")
+    ap.add_argument("--mono", action="store_true", help="no colours")
     ap.add_argument("--json", action="store_true",
                     help="print a window's numbers as JSON lines")
     ap.add_argument("-n", "--count", type=int, default=0,

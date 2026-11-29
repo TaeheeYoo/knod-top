@@ -21,11 +21,17 @@ All numbers are shares of samples within a window (`-i`, 1 s by default), not ha
 
 ## Reading it
 
-Every share is drawn as a grey, from black (never) to white (always). An SIMD cell is white when all its wave slots are full in the occupancy view. A lane is white when every resident wave has that lane in EXEC. On a terminal without 256 colours, coloured bars `▁▂▃▄▅▆▇█` are used instead. `--bars` asks for the bars, `--ascii` for plain ASCII steps, `--mono` for no colour at all.
+Each share is a cell coloured on a scale from 0% to 100%. The legend above each block shows the scale.
+
+- `heat` (the default on 256 colours): black, dark red, red, orange, yellow, white.
+- `grey`: black to white.
+- `bars`: `▁▂▃▄▅▆▇█` in colour; this is used where there are no 256 colours.
+
+With auto scale (`a`, or `--auto`), the scale runs from the lowest value on screen to the highest, so that close values such as 82% and 87% end up far apart. The legend then shows that range.
 
 ## Keys
 
-`q` quit · `v` per-SIMD view (occupancy, lanes, memory wait, barrier) · `+`/`-` window length · `p` pause
+`q` quit · `v` per-SIMD view (occupancy, lanes, memory wait, barrier) · `c` colours · `a` auto scale · `+`/`-` window length · `p` pause
 
 ## Notes
 
