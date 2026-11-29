@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""knod-top: what an AMD GPU's units are doing, in detail, live.
+
+Three sources, none of which needs ROCm:
+
+  waves   debugfs amdgpu_wave: every wave slot of every SIMD, sampled over
+          and over.  Each SIMD's occupancy, the share of its waves' lanes
+          EXEC has on, how many of them wait on memory or a barrier; each
+          lane's share; which VMID and queue the waves belong to.
+  grbm    debugfs amdgpu_regs: GRBM_STATUS, _STATUS2 and _STATUS_SE<n>
+          sampled fast, for each block's busy share, the whole GPU and each
+          shader engine.
+  smu     sysfs gpu_metrics and friends: GFX and memory controller (UMC)
+          activity, clocks, power, temperatures, VRAM in use.
+
+Run as root on the machine with the GPU.  Keys: q quit, v the per-SIMD
+view (occupancy, lanes, memory wait, barrier), +/- the interval, p pause.
+"""
+
+import argparse
+import curses
+import glob
+import json
+import os
+import struct
+import sys
+import threading
+import time
+
+AMD = "0x1002"
+GLYPHS = " .:-=+*#%@"
+
+# GRBM_STATUS (gc 10.3 and 11 alike), bit: name
+GRBM_STATUS_BITS = {31: "GUI", 29: "CP", 22: "SPI", 14: "TA", 30: "CB",
+                    26: "DB", 20: "SX", 21: "GE", 15: "GDS"}
+GRBM_STATUS2_BITS = {16: "EA", 27: "TCP", 29: "CPC", 30: "CPG", 28: "CPF",
+                     26: "RLC", 21: "SDMA"}
+GRBM_SE_BITS = {27: "SPI", 25: "TA", 4: "TCP", 26: "SX", 21: "RMI",
+                31: "CB", 30: "DB"}
+REG_GRBM_STATUS = 0x0da4
+REG_GRBM_STATUS2 = 0x0da2
+REG_GRBM_SE = [0x0da5, 0x0da6, 0x0dae, 0x0daf, 0x0db0, 0x0db1]
+
+
+def rd(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def popcount(v):
+    return bin(v).count("1")
+
+
+class Device:
+    """The card: its sysfs and debugfs, KFD topology and GC register base."""
+
+    def __init__(self, card=None):
+        cards = sorted(glob.glob("/sys/class/drm/card[0-9]*/device/vendor"))
+        cards = [c for c in cards if rd(c) == AMD and "-" not in c]
+        if card is not None:
+            cards = [c for c in cards if f"/card{card}/" in c]
+        if not cards:
+            sys.exit("knod-top: no AMD GPU found")
+        self.sys = os.path.dirname(cards[0])
+        self.card = cards[0].split("/")[4]
+        self.bdf = os.path.basename(os.path.realpath(self.sys))
+        self.debugfs = self._debugfs()
+        self.topo = self._kfd_topology()
+        self.gc_base = self._gc_base()
+
+        t = self.topo
+        self.gfx = int(t.get("gfx_target_version", 0))
+        self.num_sa = int(t.get("array_count", 0))
+        self.sa_per_se = max(1, int(t.get("simd_arrays_per_engine", 1)))
+        self.num_se = max(1, self.num_sa // self.sa_per_se)
+        self.cu_per_sa = int(t.get("cu_per_simd_array", 0))
+        self.simd_per_cu = int(t.get("simd_per_cu", 2))
+        self.max_waves = int(t.get("max_waves_per_simd", 16))
+        self.wgp_per_sa = max(1, self.cu_per_sa // 2)
+        self.simd_per_wgp = 2 * self.simd_per_cu
+        self.cu_count = int(t.get("simd_count", 0)) // max(1, self.simd_per_cu)
+        if self.gfx < 100000:
+            sys.exit(f"knod-top: gfx{self.gfx} - only gfx10 and later")
+
+    def _debugfs(self):
+        for d in glob.glob("/sys/kernel/debug/dri/*/"):
+            name = rd(d + "name", "")
+            if self.bdf in name:
+                return d
+        return None
+
+    def _kfd_topology(self):
+        b, rest = self.bdf.split(":")[1:]
+        dev, fn = rest.split(".")
+        loc = (int(b, 16) << 8) | (int(dev, 16) << 3) | int(fn, 16)
+        for p in glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties"):
+            props = {}
+            for line in (rd(p, "") or "").splitlines():
+                k, _, v = line.partition(" ")
+                props[k] = v
+            if props.get("location_id") == str(loc) and \
+               int(props.get("simd_count", 0)):
+                return props
+        return {}
+
+    def _gc_base(self):
+        v = rd(self.sys + "/ip_discovery/die/0/GC/0/base_addr")
+        return int(v.splitlines()[0], 16) if v else None
+
+
+class Smu:
+    """gpu_metrics and the plain sysfs files."""
+
+    def __init__(self, dev):
+        self.dev = dev
+        hw = glob.glob(dev.sys + "/hwmon/hwmon*")
+        self.hwmon = hw[0] if hw else None
+
+    def metrics(self):
+        m = {}
+        try:
+            with open(self.dev.sys + "/gpu_metrics", "rb") as f:
+                b = f.read()
+        except OSError:
+            b = b""
+        if len(b) >= 4:
+            size, frev, crev = struct.unpack_from("<HBB", b, 0)
+            m["metrics"] = f"v{frev}.{crev}"
+            if frev == 1 and crev == 0 and len(b) >= 76:
+                o = 16
+                temps = struct.unpack_from("<6H", b, o)
+                act = struct.unpack_from("<3H", b, o + 12)
+                power = struct.unpack_from("<H", b, o + 18)[0]
+                cur = struct.unpack_from("<7H", b, 62)
+            elif frev == 1 and len(b) >= 72:
+                temps = struct.unpack_from("<6H", b, 4)
+                act = struct.unpack_from("<3H", b, 16)
+                power = struct.unpack_from("<H", b, 22)[0]
+                cur = struct.unpack_from("<7H", b, 54)
+            else:
+                temps = act = cur = None
+                power = 0xffff
+            if act:
+                ok = lambda v: None if v == 0xffff else v
+                m["gfx_act"], m["umc_act"], m["mm_act"] = map(ok, act)
+                m["power_w"] = ok(power)
+                t = [ok(v) for v in temps]
+                t = [v / 100 if v is not None and v > 1000 else v for v in t]
+                m["t_edge"], m["t_hot"], m["t_mem"] = t[0], t[1], t[2]
+                m["gfxclk"], m["socclk"], m["uclk"] = map(ok, cur[:3])
+        m["gpu_busy"] = rd(self.dev.sys + "/gpu_busy_percent")
+        m["mem_busy"] = rd(self.dev.sys + "/mem_busy_percent")
+        used = rd(self.dev.sys + "/mem_info_vram_used")
+        total = rd(self.dev.sys + "/mem_info_vram_total")
+        if used and total:
+            m["vram"] = (int(used) >> 20, int(total) >> 20)
+        if self.hwmon and m.get("power_w") is None:
+            p = rd(self.hwmon + "/power1_average") or \
+                rd(self.hwmon + "/power1_input")
+            if p:
+                m["power_w"] = int(p) // 1000000
+        return m
+
+
+class Grbm(threading.Thread):
+    """GRBM busy bits sampled as fast as the reads go, in the background."""
+
+    def __init__(self, dev):
+        super().__init__(daemon=True)
+        self.ok = dev.debugfs is not None and dev.gc_base is not None
+        self.err = None
+        self.lock = threading.Lock()
+        self.num_se = min(dev.num_se, len(REG_GRBM_SE))
+        self._reset()
+        if not self.ok:
+            self.err = "no debugfs or GC base"
+            return
+        try:
+            self.fd = os.open(dev.debugfs + "amdgpu_regs", os.O_RDONLY)
+        except OSError as e:
+            self.ok, self.err = False, str(e)
+            return
+        base = dev.gc_base
+        self.regs = [(base + REG_GRBM_STATUS) * 4,
+                     (base + REG_GRBM_STATUS2) * 4] + \
+                    [(base + r) * 4 for r in REG_GRBM_SE[:self.num_se]]
+
+    def _reset(self):
+        self.n = 0
+        self.top = {k: 0 for k in list(GRBM_STATUS_BITS.values()) +
+                    list(GRBM_STATUS2_BITS.values())}
+        self.se = [{k: 0 for k in GRBM_SE_BITS.values()}
+                   for _ in range(self.num_se)]
+
+    def run(self):
+        while self.ok:
+            try:
+                v = [struct.unpack("<I", os.pread(self.fd, 4, r))[0]
+                     for r in self.regs]
+            except OSError as e:
+                self.ok, self.err = False, str(e)
+                return
+            with self.lock:
+                self.n += 1
+                for bit, name in GRBM_STATUS_BITS.items():
+                    self.top[name] += (v[0] >> bit) & 1
+                for bit, name in GRBM_STATUS2_BITS.items():
+                    self.top[name] += (v[1] >> bit) & 1
+                for i in range(self.num_se):
+                    for bit, name in GRBM_SE_BITS.items():
+                        self.se[i][name] += (v[2 + i] >> bit) & 1
+            time.sleep(0.0002)
+
+    def take(self):
+        with self.lock:
+            n = max(1, self.n)
+            out = {"samples": self.n,
+                   "top": {k: 100.0 * v / n for k, v in self.top.items()},
+                   "se": [{k: 100.0 * v / n for k, v in s.items()}
+                          for s in self.se]}
+            self._reset()
+        return out
+
+
+class Waves:
+    """Every wave slot, read through amdgpu_wave, folded into per-SIMD stats.
+
+    gfx10 and later take the SIMD in the instance: wgp << 2 | simd.  Where a
+    wave says it is (HW_ID1) is what places it, not the loop's indices.
+    """
+
+    def __init__(self, dev, max_waves=None):
+        self.dev = dev
+        self.err = None
+        self.gfx11 = dev.gfx >= 110000
+        self.slots = min(dev.max_waves, max_waves or dev.max_waves)
+        self.fd = None
+        self.reset()
+        if dev.debugfs is None:
+            self.err = "no debugfs for the card"
+            return
+        try:
+            self.fd = os.open(dev.debugfs + "amdgpu_wave", os.O_RDONLY)
+        except OSError as e:
+            self.err = str(e)
+
+    def reset(self):
+        d = self.dev
+        self.scans = 0
+        self.scan_s = 0.0
+        n = d.num_se * d.sa_per_se * d.wgp_per_sa * d.simd_per_wgp
+        self.waves = [0] * n
+        self.lanes = [0] * n
+        self.width = [0] * n
+        self.memw = [0] * n
+        self.barrier = [0] * n
+        self.lane_hist = [0] * 64
+        self.lane_waves = [0, 0]
+        self.owners = {}
+        self.vgprs = 0
+
+    def idx(self, se, sa, wgp, simd):
+        d = self.dev
+        return ((se * d.sa_per_se + sa) * d.wgp_per_sa + wgp) * \
+            d.simd_per_wgp + simd
+
+    def scan(self):
+        if self.fd is None:
+            return
+        d = self.dev
+        t0 = time.monotonic()
+        seen = set()
+        for se in range(d.num_se):
+            for sa in range(d.sa_per_se):
+                for wgp in range(d.wgp_per_sa):
+                    for simd in range(d.simd_per_wgp):
+                        inst = (wgp << 2) | simd
+                        for w in range(self.slots):
+                            pos = (se << 7) | (sa << 15) | (inst << 23) | \
+                                  (w << 31)
+                            try:
+                                b = os.pread(self.fd, 64, pos)
+                            except OSError as e:
+                                self.err = str(e)
+                                self.fd = None
+                                return
+                            self._one(b, seen)
+        self.scans += 1
+        self.scan_s += time.monotonic() - t0
+
+    def _one(self, b, seen):
+        if len(b) < 52:
+            return
+        f = struct.unpack_from("<16I", b, 0)
+        status = f[1]
+        if not (status >> 16) & 1:
+            return
+        exec_lo, exec_hi, hw1, hw2 = f[4], f[5], f[6], f[7]
+        if self.gfx11:
+            gpr, ib, ib2 = f[8], f[11], f[12]
+            vm = (ib >> 10) & 0x3f
+            lgkm = (ib >> 4) & 0x3f
+            vgpr = (gpr >> 12) & 0xff
+            se = (hw1 >> 18) & 7
+        else:
+            gpr, ib, ib2 = f[9], f[12], f[13]
+            vm = (ib & 0xf) | (((ib >> 22) & 3) << 4)
+            lgkm = (ib >> 8) & 0xf
+            vgpr = (gpr >> 8) & 0xff
+            se = (hw1 >> 18) & 3
+        wave_id = hw1 & 0x1f
+        simd = (hw1 >> 8) & 3
+        wgp = (hw1 >> 10) & 0xf
+        sa = (hw1 >> 16) & 1
+        key = (se, sa, wgp, simd, wave_id)
+        if key in seen:
+            return
+        seen.add(key)
+        d = self.dev
+        if se >= d.num_se or sa >= d.sa_per_se or wgp >= d.wgp_per_sa:
+            return
+        i = self.idx(se, sa, wgp, simd)
+        wave64 = (ib2 >> 11) & 1
+        width = 64 if wave64 else 32
+        ex = exec_lo | (exec_hi << 32) if wave64 else exec_lo
+        self.waves[i] += 1
+        self.lanes[i] += popcount(ex)
+        self.width[i] += width
+        self.memw[i] += 1 if (vm or lgkm) else 0
+        self.barrier[i] += (status >> 12) & 1
+        self.lane_waves[wave64] += 1
+        for lane in range(width):
+            if (ex >> lane) & 1:
+                self.lane_hist[lane] += 1
+        owner = ((hw2 >> 24) & 0xf, (hw2 >> 8) & 3, (hw2 >> 4) & 3, hw2 & 0xf)
+        self.owners[owner] = self.owners.get(owner, 0) + 1
+        self.vgprs += vgpr
+
+    def take(self):
+        d = self.dev
+        s = max(1, self.scans)
+        n = len(self.waves)
+        out = {"scans": self.scans,
+               "scan_ms": 1000.0 * self.scan_s / s,
+               "occ": [self.waves[i] / s / self.slots for i in range(n)],
+               "lanes": [self.lanes[i] / self.width[i] if self.width[i]
+                         else 0.0 for i in range(n)],
+               "memw": [self.memw[i] / self.waves[i] if self.waves[i]
+                        else 0.0 for i in range(n)],
+               "barrier": [self.barrier[i] / self.waves[i] if self.waves[i]
+                           else 0.0 for i in range(n)],
+               "avg_waves": [self.waves[i] / s for i in range(n)]}
+        tw = sum(self.waves)
+        out["waves"] = tw / s
+        out["lane_hist"] = [v / tw if tw else 0.0 for v in self.lane_hist]
+        out["wave64_share"] = self.lane_waves[1] / tw if tw else 0.0
+        out["owners"] = sorted(((k, v / s) for k, v in self.owners.items()),
+                               key=lambda kv: -kv[1])
+        out["vgprs"] = self.vgprs / tw if tw else 0.0
+        simd_busy = [w > 0 for w in out["avg_waves"]]
+        out["simds_used"] = sum(simd_busy)
+        out["simds"] = n
+        per_wgp = d.simd_per_wgp
+        out["wgps_used"] = sum(any(simd_busy[j:j + per_wgp])
+                               for j in range(0, n, per_wgp))
+        out["wgps"] = n // per_wgp
+        self.reset()
+        return out
+
+
+def summarise(dev, w, g, m):
+    """One window's numbers, per SE and in all."""
+    d = dev
+    per = d.sa_per_se * d.wgp_per_sa * d.simd_per_wgp
+    se = []
+    for s in range(d.num_se):
+        sl = slice(s * per, (s + 1) * per)
+        occ = w["occ"][sl] if w else []
+        avg = w["avg_waves"][sl] if w else []
+        tot = sum(avg) or 1
+        row = {"occ": 100 * sum(occ) / max(1, len(occ)),
+               "lanes": 100 * sum(a * l for a, l in
+                                  zip(avg, w["lanes"][sl])) / tot if w else 0,
+               "memw": 100 * sum(a * x for a, x in
+                                 zip(avg, w["memw"][sl])) / tot if w else 0,
+               "simds_used": sum(1 for a in avg if a > 0)}
+        if g and s < len(g["se"]):
+            row.update(g["se"][s])
+        se.append(row)
+    return {"device": dev.card, "bdf": dev.bdf, "gfx": dev.gfx,
+            "smu": m, "grbm": g and {"samples": g["samples"],
+                                     "top": g["top"]},
+            "se": se,
+            "waves": w and {k: w[k] for k in
+                            ("scans", "scan_ms", "waves", "simds_used",
+                             "simds", "wgps_used", "wgps", "wave64_share",
+                             "vgprs", "lane_hist")},
+            "owners": w and [{"vmid": k[0], "me": k[1], "pipe": k[2],
+                              "queue": k[3], "waves": v}
+                             for k, v in w["owners"][:16]]}
+
+
+class Sampler:
+    """Wave scans in a thread of their own, as many as fit in a window."""
+
+    def __init__(self, dev, args):
+        self.dev = dev
+        self.smu = Smu(dev)
+        self.grbm = Grbm(dev) if not args.no_grbm else None
+        self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
+        self.lock = threading.Lock()
+        self.stop = False
+        if self.grbm and self.grbm.ok:
+            self.grbm.start()
+        if self.waves and self.waves.fd is not None:
+            threading.Thread(target=self._scan, daemon=True).start()
+
+    def _scan(self):
+        while not self.stop and self.waves.fd is not None:
+            with self.lock:
+                self.waves.scan()
+
+    def take(self):
+        w = None
+        if self.waves and (self.waves.fd is not None or self.waves.scans):
+            with self.lock:
+                w = self.waves.take()
+        g = self.grbm.take() if self.grbm and self.grbm.ok else None
+        return w, g, self.smu.metrics()
+
+
+def fmt(v, unit="", none="-"):
+    return none if v is None else f"{v}{unit}"
+
+
+def glyph(x):
+    return GLYPHS[min(len(GLYPHS) - 1, max(0, int(x * (len(GLYPHS) - 1) + 0.5)))]
+
+
+VIEWS = ["occ", "lanes", "memw", "barrier"]
+VIEW_NAMES = {"occ": "occupancy (waves / slots)",
+              "lanes": "lanes on (EXEC) of resident waves",
+              "memw": "waves waiting on memory (vm/lgkm cnt > 0)",
+              "barrier": "waves in a barrier"}
+
+
+def draw(scr, dev, samp, w, g, m, view, interval, paused):
+    scr.erase()
+    H, W = scr.getmaxyx()
+    y = 0
+
+    def put(text, attr=0):
+        nonlocal y
+        if y < H - 1:
+            scr.addnstr(y, 0, text, W - 1, attr)
+        y += 1
+
+    put(f"knod-top  {dev.card} {dev.bdf}  gfx{dev.gfx}  "
+        f"{dev.num_se} SE x {dev.sa_per_se} SA x {dev.wgp_per_sa} WGP x "
+        f"{dev.simd_per_wgp} SIMD, {dev.max_waves} waves/SIMD  "
+        f"[{interval:.1f}s{' paused' if paused else ''}]", curses.A_BOLD)
+    vram = m.get("vram")
+    put(f"SMU {m.get('metrics', '-')}: gfx {fmt(m.get('gfx_act'), '%')}  "
+        f"umc(mem) {fmt(m.get('umc_act'), '%')}  "
+        f"sysfs gpu {fmt(m.get('gpu_busy'), '%')} mem {fmt(m.get('mem_busy'), '%')}  "
+        f"clk gfx {fmt(m.get('gfxclk'))} soc {fmt(m.get('socclk'))} "
+        f"mem {fmt(m.get('uclk'))} MHz  {fmt(m.get('power_w'), ' W')}  "
+        f"edge {fmt(m.get('t_edge'), 'C')} hot {fmt(m.get('t_hot'), 'C')} "
+        f"mem {fmt(m.get('t_mem'), 'C')}  "
+        f"VRAM {vram[0] if vram else '-'}/{vram[1] if vram else '-'} MiB")
+    if g:
+        t = g["top"]
+        put("GRBM busy %: " + "  ".join(f"{k} {t[k]:5.1f}" for k in
+            ("GUI", "CP", "CPC", "SPI", "TA", "TCP", "EA", "SX", "GDS",
+             "SDMA", "RLC")) + f"   ({g['samples']} samples)")
+    elif samp.grbm:
+        put(f"GRBM: {samp.grbm.err}")
+    if w:
+        put(f"waves: {w['waves']:.1f} resident  SIMDs used "
+            f"{w['simds_used']}/{w['simds']}  WGPs used "
+            f"{w['wgps_used']}/{w['wgps']}  wave64 {100 * w['wave64_share']:.0f}%  "
+            f"VGPR blocks/wave {w['vgprs']:.1f}  "
+            f"({w['scans']} scans, {w['scan_ms']:.0f} ms each)")
+    elif samp.waves:
+        put(f"waves: {samp.waves.err}")
+    y += 1
+
+    s = summarise(dev, w, g, m)
+    put(" SE  occ%  lanes%  memw%  SIMDs  " +
+        "  ".join(f"{k:>4}" for k in GRBM_SE_BITS.values()), curses.A_UNDERLINE)
+    for i, row in enumerate(s["se"]):
+        busy = "  ".join(f"{row.get(k, 0):4.0f}" if k in row else "   -"
+                         for k in GRBM_SE_BITS.values())
+        put(f" {i:2d}  {row['occ']:4.0f}  {row['lanes']:6.0f}  "
+            f"{row['memw']:5.0f}  {row['simds_used']:5d}  {busy}")
+    y += 1
+
+    if w:
+        put(f"per SIMD, {VIEW_NAMES[view]}:  '{GLYPHS}' = 0..100%  "
+            "(v cycles)", curses.A_UNDERLINE)
+        vals = w[view]
+        for se in range(dev.num_se):
+            for sa in range(dev.sa_per_se):
+                cells = []
+                for wgp in range(dev.wgp_per_sa):
+                    i = samp.waves.idx(se, sa, wgp, 0)
+                    cells.append("[" + "".join(
+                        glyph(vals[i + k]) for k in range(dev.simd_per_wgp)) + "]")
+                put(f" SE{se} SA{sa} " + " ".join(cells))
+        y += 1
+        hist = w["lane_hist"]
+        put("lane on share (all waves), lanes 0..31 / 32..63:", curses.A_UNDERLINE)
+        put(" " + "".join(glyph(v) for v in hist[:32]) +
+            f"   min {100 * min(hist[:32]):.0f}% max {100 * max(hist[:32]):.0f}%")
+        if w["wave64_share"]:
+            put(" " + "".join(glyph(v) for v in hist[32:]))
+        y += 1
+        put("waves by owner:  vmid me pipe queue  waves", curses.A_UNDERLINE)
+        for (vmid, me, pipe, q), n in w["owners"][:max(0, H - y - 1)]:
+            put(f"                  {vmid:4d} {me:2d} {pipe:4d} {q:5d}  {n:6.1f}")
+    scr.refresh()
+
+
+def ui(scr, dev, samp, args):
+    curses.curs_set(0)
+    scr.nodelay(True)
+    interval, view, paused = args.interval, "occ", False
+    w = g = None
+    m = {}
+    nxt = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if now >= nxt:
+            nxt = now + interval
+            if not paused:
+                w, g, m = samp.take()
+            draw(scr, dev, samp, w, g, m, view, interval, paused)
+        c = scr.getch()
+        if c in (ord("q"), 27):
+            return
+        if c == ord("v"):
+            view = VIEWS[(VIEWS.index(view) + 1) % len(VIEWS)]
+            draw(scr, dev, samp, w, g, m, view, interval, paused)
+        elif c == ord("+"):
+            interval = min(10.0, interval * 2)
+        elif c == ord("-"):
+            interval = max(0.25, interval / 2)
+        elif c == ord("p"):
+            paused = not paused
+        time.sleep(0.05)
+
+
+def set_gfxoff(dev, on):
+    """0 to amdgpu_gfxoff keeps GFX powered, so register reads see it."""
+    if not dev.debugfs:
+        return False
+    try:
+        with open(dev.debugfs + "amdgpu_gfxoff", "wb") as f:
+            f.write(struct.pack("<I", 1 if on else 0))
+        return True
+    except OSError:
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("-c", "--card", type=int, help="DRM card number")
+    ap.add_argument("-i", "--interval", type=float, default=1.0,
+                    help="seconds a window lasts (1)")
+    ap.add_argument("--max-waves", type=int,
+                    help="wave slots to read per SIMD (all)")
+    ap.add_argument("--no-waves", action="store_true")
+    ap.add_argument("--no-grbm", action="store_true")
+    ap.add_argument("--keep-gfxoff", action="store_true",
+                    help="leave GFXOFF as it is (reads may see zeros)")
+    ap.add_argument("--json", action="store_true",
+                    help="print a window's numbers as JSON lines")
+    ap.add_argument("-n", "--count", type=int, default=0,
+                    help="with --json, windows to print (0: forever)")
+    args = ap.parse_args()
+
+    dev = Device(args.card)
+    if os.geteuid() != 0:
+        print("knod-top: debugfs needs root; showing SMU numbers only",
+              file=sys.stderr)
+        args.no_waves = args.no_grbm = True
+    gfxoff = not args.keep_gfxoff and set_gfxoff(dev, False)
+    samp = Sampler(dev, args)
+    try:
+        if args.json:
+            i = 0
+            while not args.count or i < args.count:
+                time.sleep(args.interval)
+                w, g, m = samp.take()
+                print(json.dumps(summarise(dev, w, g, m)), flush=True)
+                i += 1
+        else:
+            curses.wrapper(ui, dev, samp, args)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        samp.stop = True
+        if gfxoff:
+            set_gfxoff(dev, True)
+
+
+if __name__ == "__main__":
+    main()

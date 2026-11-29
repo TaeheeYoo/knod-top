@@ -1,0 +1,30 @@
+# knod-top
+
+What an AMD GPU's units are doing, in detail, live. Where amdgpu_top shows a GPU's busy share as one number, knod-top shows each SIMD, each lane, and each shader engine's blocks.
+
+```
+sudo ./knod_top.py            # curses view
+sudo ./knod_top.py --json -n 5 -i 2   # five 2 s windows as JSON lines
+```
+
+The tool needs root, because it reads debugfs. gfx10 and later are supported (RDNA2, RDNA3). ROCm is not needed.
+
+## Sources
+
+| source | what | how |
+|---|---|---|
+| waves | Per SIMD: occupancy (resident waves / slots), lanes EXEC has on, share of waves waiting on memory (`vm_cnt`/`lgkm_cnt` > 0) or in a barrier. The share of each lane. Waves by VMID / ME / pipe / queue. SIMDs and WGPs in use. | `debugfs amdgpu_wave`. Every wave slot of every SIMD is read over and over. A wave is placed where its `HW_ID1` says it is. |
+| grbm | Busy share of each block: GUI, CP, CPC, SPI, TA, TCP, EA (memory arbiter), SX, … for the whole GPU, and SPI / TA / TCP / SX / … for each SE. | `debugfs amdgpu_regs`: `GRBM_STATUS`, `GRBM_STATUS2`, `GRBM_STATUS_SE<n>` sampled in a thread. The GC base address comes from sysfs `ip_discovery`. |
+| smu | GFX and memory-controller (UMC) activity, clocks, power, temperatures, VRAM in use. | sysfs `gpu_metrics`, `gpu_busy_percent`, `mem_busy_percent`, `mem_info_vram_*`, hwmon. |
+
+All numbers are shares of samples within a window (`-i`, 1 s by default), not hardware counters. A share is as fine as the number of samples taken. The status line shows how many scans and GRBM reads a window had.
+
+## Keys
+
+`q` quit · `v` per-SIMD view (occupancy, lanes, memory wait, barrier) · `+`/`-` window length · `p` pause
+
+## Notes
+
+- While running, knod-top writes 0 to `amdgpu_gfxoff`, so that register reads see a powered GFX block. It restores the setting on exit. `--keep-gfxoff` leaves GFXOFF alone.
+- A full wave scan reads every slot through the kernel, about 2–3 thousand reads on a large part. `--max-waves N` reads only the first N slots of each SIMD.
+- "Lanes on" counts EXEC bits of resident waves. A wave that is waiting still has its lanes on; read it together with "memw".
