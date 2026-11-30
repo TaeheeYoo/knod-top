@@ -17,6 +17,8 @@ The tool needs root, because it reads debugfs. gfx10 and later are supported (RD
 | grbm | Busy share of each block: GUI, CP, CPC, SPI, TA, TCP, EA (memory arbiter), SX, … for the whole GPU, and SPI / TA / TCP / SX / … for each SE. | `debugfs amdgpu_regs`: `GRBM_STATUS`, `GRBM_STATUS2`, `GRBM_STATUS_SE<n>` sampled in a thread. The GC base address comes from sysfs `ip_discovery`. |
 | smu | GFX and memory-controller (UMC) activity, clocks, power, temperatures, VRAM in use. | sysfs `gpu_metrics`, `gpu_busy_percent`, `mem_busy_percent`, `mem_info_vram_*`, hwmon. |
 
+Where knod is loaded, a **knod GDA** line also shows. It reads debugfs `knod/gda` and gives each queue's packets a second, rounds a second, and packets a round. A round near the workgroup's lanes means the shader always had a full batch waiting.
+
 All numbers are shares of samples within a window (`-i`, 1 s by default), not hardware counters. A share is as fine as the number of samples taken. The status line shows how many scans and GRBM reads a window had.
 
 ## Reading it
@@ -39,4 +41,5 @@ With auto scale (`a`, or `--auto`), the scale runs from the lowest value on scre
 - Which SEs and WGPs a part has, and which are harvested (shown as `harvested` and `----`), comes from the `AMDGPU_INFO_DEV_INFO` CU bitmap on the card's render node. Without it, every slot the KFD topology allows is drawn.
 - A full wave scan reads every slot through the kernel, about 2–3 thousand reads on a large part. `--max-waves N` reads only the first N slots of each SIMD.
 - "Lanes on" counts EXEC bits of resident waves. A wave that is waiting still has its lanes on; read it together with "stall".
+- A running wave read without halting it can come back torn, with fields of another wave mixed in. A wave is counted only when two reads in a row agree on what stays the same while it lives: HW_ID1, HW_ID2, its GPR allocation and wave64. It is read up to three more times; a wave that never settles is counted as torn in the status line.
 - Each live wave is read twice in a row, some tens of µs apart. If its PC has not moved and it has memory outstanding, it counts as **stall**: it is stopped on an `s_waitcnt`, waiting for memory. If its PC has not moved and nothing is outstanding, it counts as **held**: it is in `s_sleep`, a barrier, or one long instruction. **infl** is the share of waves with memory requests in flight (`vm`/`lgkm`/`vs` counters > 0), whether or not they wait on them. It is an upper bound on stall, not a stall.

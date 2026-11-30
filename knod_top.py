@@ -227,6 +227,51 @@ class Smu:
         return m
 
 
+class KnodGda:
+    """knod's GDA queues, where knod is loaded: each queue's packets and
+    rounds over a window from debugfs knod/gda.  A round near the
+    workgroup's lanes means the shader always had a full batch waiting."""
+
+    def __init__(self, dev):
+        self.path = dev.debugfs + "knod/gda" if dev.debugfs else None
+        self.last = None
+
+    def ok(self):
+        return self.path is not None and os.path.exists(self.path)
+
+    def _read(self):
+        q = {}
+        for line in (rd(self.path, "") or "").splitlines():
+            f = line.split()
+            if len(f) > 6 and f[0].startswith("q") and f[1] == "live":
+                kv = dict(zip(f[1::2], f[2::2]))
+                try:
+                    q[int(f[0][1:])] = (int(kv["rounds"]), int(kv["packets"]))
+                except (KeyError, ValueError):
+                    pass
+        return time.monotonic(), q
+
+    def take(self):
+        if not self.ok():
+            return None
+        now = self._read()
+        last, self.last = self.last, now
+        if not last:
+            return None
+        dt = max(1e-6, now[0] - last[0])
+        rows = []
+        for q, (r, p) in sorted(now[1].items()):
+            r0, p0 = last[1].get(q, (r, p))
+            dr, dp = r - r0, p - p0
+            rows.append({"q": q, "mpps": dp / dt / 1e6,
+                         "krounds": dr / dt / 1e3,
+                         "per_round": dp / dr if dr else 0.0})
+        tp = sum(x["mpps"] for x in rows)
+        tr = sum(x["krounds"] for x in rows)
+        return {"mpps": tp, "krounds": tr,
+                "per_round": 1e3 * tp / tr if tr else 0.0, "queues": rows}
+
+
 class Grbm(threading.Thread):
     """GRBM busy bits sampled as fast as the reads go, in the background."""
 
@@ -313,6 +358,7 @@ class Waves:
         d = self.dev
         self.scans = 0
         self.scan_s = 0.0
+        self.torn = 0
         n = d.num_se * d.sa_per_se * d.wgp_per_sa * d.simd_per_wgp
         self.waves = [0] * n
         self.lanes = [0] * n
@@ -348,17 +394,49 @@ class Waves:
                             pos = (se << 7) | (sa << 15) | (inst << 23) | \
                                   (w << 31)
                             try:
-                                b = os.pread(self.fd, 64, pos)
-                                live = self._one(b, seen)
-                                if live:
-                                    self._again(live, os.pread(self.fd, 64,
-                                                               pos))
+                                pair = self._settle(pos)
+                                if pair:
+                                    live = self._one(pair[0], seen)
+                                    if live:
+                                        self._again(live, pair[1])
                             except OSError as e:
                                 self.err = str(e)
                                 self.fd = None
                                 return
         self.scans += 1
         self.scan_s += time.monotonic() - t0
+
+    def _ids(self, b):
+        """What stays the same while a wave lives - HW_ID1, HW_ID2, its
+        GPR allocation, wave64 - or None for no wave."""
+        if len(b) < 56:
+            return None
+        f = struct.unpack_from("<14I", b, 0)
+        if not (f[1] >> 16) & 1:
+            return None
+        if self.gfx11:
+            return f[6], f[7], f[8], (f[12] >> 11) & 1
+        return f[6], f[7], f[9], (f[13] >> 11) & 1
+
+    def _settle(self, pos):
+        """A slot read twice in a row, the two agreeing on the wave: a
+        running wave read without halting it can come back torn, another
+        wave's fields mixed in.  None for no wave, or one that never
+        settled."""
+        b = os.pread(self.fd, 64, pos)
+        ids = self._ids(b)
+        if ids is None:
+            return None
+        for _ in range(3):
+            b2 = os.pread(self.fd, 64, pos)
+            ids2 = self._ids(b2)
+            if ids2 is None:
+                return None
+            if ids2 == ids:
+                return b, b2
+            b, ids = b2, ids2
+        self.torn += 1
+        return None
 
     def _again(self, live, b):
         """The same wave read again at once: a PC that has not moved is a
@@ -434,6 +512,7 @@ class Waves:
         n = len(self.waves)
         out = {"scans": self.scans,
                "scan_ms": 1000.0 * self.scan_s / s,
+               "torn": self.torn / s,
                "occ": [self.waves[i] / s / self.slots for i in range(n)],
                "lanes": [self.lanes[i] / self.width[i] if self.width[i]
                          else 0.0 for i in range(n)],
@@ -501,7 +580,7 @@ def summarise(dev, w, g, m):
                                      "top": g["top"]},
             "se": se,
             "waves": w and {k: w[k] for k in
-                            ("scans", "scan_ms", "waves", "simds_used",
+                            ("scans", "scan_ms", "torn", "waves", "simds_used",
                              "simds", "wgps_used", "wgps", "wave64_share",
                              "vgprs", "lane_hist")},
             "owners": w and [{"vmid": k[0], "me": k[1], "pipe": k[2],
@@ -515,6 +594,9 @@ class Sampler:
     def __init__(self, dev, args):
         self.dev = dev
         self.smu = Smu(dev)
+        self.knod = KnodGda(dev)
+        if self.knod.ok():
+            self.knod.take()
         self.grbm = Grbm(dev) if not args.no_grbm else None
         self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
         self.lock = threading.Lock()
@@ -535,7 +617,11 @@ class Sampler:
             with self.lock:
                 w = self.waves.take()
         g = self.grbm.take() if self.grbm and self.grbm.ok else None
-        return w, g, self.smu.metrics()
+        m = self.smu.metrics()
+        k = self.knod.take()
+        if k:
+            m["knod"] = k
+        return w, g, m
 
 
 def fmt(v, unit="", none="-"):
@@ -674,9 +760,26 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
             f"{w['simds_used']}/{w['simds']}  WGPs used "
             f"{w['wgps_used']}/{w['wgps']}  wave64 {100 * w['wave64_share']:.0f}%  "
             f"VGPR blocks/wave {w['vgprs']:.1f}  "
-            f"({w['scans']} scans, {w['scan_ms']:.0f} ms each)")
+            f"({w['scans']} scans, {w['scan_ms']:.0f} ms each, "
+            f"{w['torn']:.1f} torn reads/scan)")
     elif samp.waves:
         put(f"waves: {samp.waves.err}")
+    k = m.get("knod")
+    if k:
+        rows = k["queues"]
+        per = [x["per_round"] for x in rows if x["krounds"]]
+        put(f"knod GDA: {k['mpps']:.2f} Mpps over {len(rows)} queues, "
+            f"{k['krounds']:.0f} k rounds/s, {k['per_round']:.1f} packets "
+            f"a round" + (f" (queues {min(per):.0f}..{max(per):.0f})"
+                          if per else ""))
+        line = "  packets/round:"
+        for x in rows:
+            cell = f" q{x['q']} {x['per_round']:.0f}"
+            if len(line) + len(cell) >= W - 1:
+                put(line)
+                line = "                "
+            line += cell
+        put(line)
     y += 1
 
     s = summarise(dev, w, g, m)
