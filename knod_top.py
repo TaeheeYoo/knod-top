@@ -607,9 +607,12 @@ class Sampler:
             threading.Thread(target=self._scan, daemon=True).start()
 
     def _scan(self):
+        # A lock taken straight back once let go starves take(): Python's
+        # is not fair, and the screen never drew.  A breath between scans.
         while not self.stop and self.waves.fd is not None:
             with self.lock:
                 self.waves.scan()
+            time.sleep(0.001)
 
     def take(self):
         w = None
