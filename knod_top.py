@@ -1024,12 +1024,15 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                     "lane in EXEC  ", PAINT.head)] +
                   PAINT.legend(lo, hi))
         for n, r in enumerate(rows):
-            put_cells([(f" {32 * n:2d}-{32 * n + 31:2d} ", 0)] +
+            put_cells([(f" {32 * n:2d}-{32 * n + 31:2d}", PAINT.label),
+                       (" ", 0)] +
                       [PAINT.cell(v, lo, hi) for v in r] +
-                      [(f"   min {100 * min(r):.0f}% max {100 * max(r):.0f}%",
-                        0)])
+                      [("   min ", PAINT.key),
+                       (f"{100 * min(r):.0f}%", PAINT.value),
+                       ("  max ", PAINT.key),
+                       (f"{100 * max(r):.0f}%", PAINT.value)])
         put("       " + "".join(f"{i:<{CELL * 8}d}" for i in range(0, 32, 8)),
-            curses.A_DIM)
+            PAINT.key)
         y += 1
         put("waves by owner:  vmid me pipe queue  waves", PAINT.head)
         for (vmid, me, pipe, q), n in w["owners"][:max(0, H - y - 1)]:
