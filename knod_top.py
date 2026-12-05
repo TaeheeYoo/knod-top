@@ -1036,9 +1036,8 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         y += 1
         put("waves by owner:  vmid me pipe queue  waves", PAINT.head)
         for (vmid, me, pipe, q), n in w["owners"][:max(0, H - y - 1)]:
-            put_cells([(" " * 18, 0),
-                       (f"{vmid:4d} {me:2d} {pipe:4d} {q:5d}  {n:6.1f}",
-                        PAINT.value)])
+            put_cells([(" " * 18, 0), (f"{vmid:4d}", PAINT.label),
+                       (f" {me:2d} {pipe:4d} {q:5d}  {n:6.1f}", PAINT.value)])
     scr.refresh()
 
 
