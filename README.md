@@ -3,6 +3,7 @@
 What an AMD GPU's units are doing, in detail, live. Where amdgpu_top shows a GPU's busy share as one number, knod-top shows each SIMD, each lane, and each shader engine's blocks.
 
 ```
+sudo ./install-deps.sh        # python3 with curses, 256-colour terminfo; checks debugfs and the GPU
 sudo ./knod_top.py            # curses view
 sudo ./knod_top.py --json -n 5 -i 2   # five 2 s windows as JSON lines
 ```
