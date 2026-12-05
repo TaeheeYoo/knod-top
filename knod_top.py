@@ -70,6 +70,10 @@ DEV_INFO_NUM_TCC = 252
 # block's counters; RLC_PERFMON_CLK_CNTL keeps their clock on (gc 10.3).
 REG_CP_PERFMON_CNTL = 0x3808
 REG_RLC_PERFMON_CLK_CNTL = 0x3ce4
+# gc 11 keeps the counters' clock on by overriding its gating instead.
+REG_RLC_CGTT_MGCG_OVERRIDE = 0x4c48
+MGCG_OVERRIDE_PERFMON_CLOCK = 1 << 10
+REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE = 0x4ed9
 REG_GL2C_SELECT = [0x3b80, 0x3b82, 0x3b84, 0x3b85]
 REG_GL2C_COUNTER = [0x3380, 0x3382, 0x3384, 0x3386]
 PERFMON_RESET, PERFMON_START = 0, 1
@@ -304,6 +308,11 @@ class L2Perf:
             self.fd = os.open(dev.debugfs + "amdgpu_regs", os.O_RDWR)
             if dev.gfx < 110000:
                 self._keep(REG_RLC_PERFMON_CLK_CNTL, 1)
+            else:
+                self._keep(REG_RLC_CGTT_MGCG_OVERRIDE,
+                           self._plain(REG_RLC_CGTT_MGCG_OVERRIDE) |
+                           MGCG_OVERRIDE_PERFMON_CLOCK)
+                self._keep(REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE, 1)
             self._keep(REG_CP_PERFMON_CNTL, PERFMON_RESET)
             for reg, (_, ev) in zip(REG_GL2C_SELECT, L2_EVENTS):
                 self._write(reg, ev)
@@ -312,8 +321,9 @@ class L2Perf:
             # when the counts stay 0.
             self.check = {
                 "select": [self._read(r, 0) & 0x3ff for r in REG_GL2C_SELECT],
-                "cntl": struct.unpack("<I", os.pread(
-                    self.fd, 4, (self.base + REG_CP_PERFMON_CNTL) * 4))[0]}
+                "cntl": self._plain(REG_CP_PERFMON_CNTL),
+                "clock": {hex(r): f"{self._plain(r):#x}"
+                          for r in self.saved if r != REG_CP_PERFMON_CNTL}}
         except OSError as e:
             self.err, self.fd = f"L2 counters: {e}", None
 
@@ -329,9 +339,12 @@ class L2Perf:
     def _read(self, reg, inst):
         return struct.unpack("<I", os.pread(self.fd, 4, self._pos(reg, inst)))[0]
 
+    def _plain(self, reg):
+        return struct.unpack("<I", os.pread(self.fd, 4,
+                                            (self.base + reg) * 4))[0]
+
     def _keep(self, reg, v):
-        self.saved[reg] = struct.unpack(
-            "<I", os.pread(self.fd, 4, (self.base + reg) * 4))[0]
+        self.saved[reg] = self._plain(reg)
         self._write(reg, v)
 
     def _counts(self):
@@ -384,9 +397,9 @@ class L2Perf:
         try:
             self._write(REG_CP_PERFMON_CNTL,
                         self.saved.get(REG_CP_PERFMON_CNTL, PERFMON_RESET))
-            if REG_RLC_PERFMON_CLK_CNTL in self.saved:
-                self._write(REG_RLC_PERFMON_CLK_CNTL,
-                            self.saved[REG_RLC_PERFMON_CLK_CNTL])
+            for reg, v in self.saved.items():
+                if reg != REG_CP_PERFMON_CNTL:
+                    self._write(reg, v)
         except OSError:
             pass
         os.close(self.fd)
