@@ -851,67 +851,97 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                 x += len(text)
         y += 1
 
-    put(f"knod-top  {dev.card} {dev.bdf}  gfx{dev.gfx}  "
-        f"{dev.num_se} SE x {dev.sa_per_se} SA x {dev.wgp_per_sa} WGP x "
-        f"{dev.simd_per_wgp} SIMD, {dev.max_waves} waves/SIMD, "
-        f"{fmt(dev.cu_active)} CU active  "
+    LBL = 14
+
+    def section(label, items, attr=0):
+        """A label, then items two spaces apart, wrapped under one another
+        past the screen's width."""
+        nonlocal y
+        lines, cur = [], ""
+        for it in items:
+            if cur and LBL + len(cur) + 2 + len(it) >= W - 1:
+                lines.append(cur)
+                cur = it
+            else:
+                cur += ("  " if cur else "") + it
+        lines.append(cur)
+        for i, line in enumerate(lines):
+            if y < H - 1:
+                scr.addnstr(y, 0, (label if not i else "").ljust(LBL), W - 1,
+                            curses.A_BOLD)
+                if W - 1 > LBL:
+                    scr.addnstr(y, LBL, line, W - 1 - LBL, attr)
+            y += 1
+
+    def num(v, f, unit="", none="-"):
+        return none if v is None else f"{v:{f}}{unit}"
+
+    put(f"knod-top  {dev.card}  {dev.bdf}  gfx{dev.gfx}   "
         f"[{interval:.1f}s{' paused' if paused else ''}]", curses.A_BOLD)
+    section("topology", [f"{dev.num_se} SE x {dev.sa_per_se} SA x "
+                         f"{dev.wgp_per_sa} WGP x {dev.simd_per_wgp} SIMD",
+                         f"{dev.max_waves} waves/SIMD",
+                         f"{fmt(dev.cu_active)} CU active"])
+    y += 1
     vram = m.get("vram")
-    put(f"SMU {m.get('metrics', '-')}: gfx {fmt(m.get('gfx_act'), '%')}  "
-        f"umc(mem) {fmt(m.get('umc_act'), '%')}  "
-        f"sysfs gpu {fmt(m.get('gpu_busy'), '%')} mem {fmt(m.get('mem_busy'), '%')}  "
-        f"clk gfx {fmt(m.get('gfxclk'))} soc {fmt(m.get('socclk'))} "
-        f"mem {fmt(m.get('uclk'))} MHz  {fmt(m.get('power_w'), ' W')}  "
-        f"edge {fmt(m.get('t_edge'), 'C')} hot {fmt(m.get('t_hot'), 'C')} "
-        f"mem {fmt(m.get('t_mem'), 'C')}  "
-        f"VRAM {vram[0] if vram else '-'}/{vram[1] if vram else '-'} MiB")
+    section("activity", [f"gfx {num(m.get('gfx_act'), '3d', '%')}",
+                         f"mem(UMC) {num(m.get('umc_act'), '3d', '%')}",
+                         f"{num(m.get('power_w'), '4d', ' W')}",
+                         f"edge {num(m.get('t_edge'), '3.0f', 'C')}",
+                         f"hotspot {num(m.get('t_hot'), '3.0f', 'C')}",
+                         f"mem {num(m.get('t_mem'), '3.0f', 'C')}"])
+    section("clocks", [f"gfx {num(m.get('gfxclk'), '4d', ' MHz')}",
+                       f"soc {num(m.get('socclk'), '4d', ' MHz')}",
+                       f"mem {num(m.get('uclk'), '4d', ' MHz')}",
+                       f"VRAM {vram[0] if vram else '-'} / "
+                       f"{vram[1] if vram else '-'} MiB"])
     if g:
         t = g["top"]
-        put("GRBM busy %: " + "  ".join(f"{k} {t[k]:5.1f}" for k in
-            ("GUI", "CP", "CPC", "SPI", "TA", "TCP", "EA", "SX", "GDS",
-             "SDMA", "RLC")) + f"   ({g['samples']} samples)")
+        section("GRBM busy", [f"{k:<4}{t[k]:4.0f}%" for k in
+                              ("GUI", "CP", "CPC", "SPI", "TA", "TCP", "EA",
+                               "SX", "GDS", "SDMA", "RLC")])
     elif samp.grbm:
-        put(f"GRBM: {samp.grbm.err}")
+        section("GRBM busy", [samp.grbm.err])
     l2 = m.get("l2")
     if l2:
-        line = (f"L2 ({l2['channels']} channels): {l2['req'] / 1e9:.2f} G req/s, "
-                f"hit {l2['hit_pct']:.1f}%, miss {l2['miss'] / 1e6:.0f} M/s, "
-                f"reads to memory {l2['mem_rd'] / 1e6:.0f} M/s")
+        items = [f"{l2['req'] / 1e9:.2f} G req/s",
+                 f"hit {l2['hit_pct']:5.1f}%",
+                 f"miss {l2['miss'] / 1e6:6.0f} M/s",
+                 f"to memory {l2['mem_rd'] / 1e6:6.0f} M rd/s"]
         if "wr_stall_pct" in l2:
-            line += f", writes to memory stalled {l2['wr_stall_pct']:.1f}%"
+            items.append(f"write stall {l2['wr_stall_pct']:4.1f}%")
+        items.append(f"({l2['channels']} channels)")
+        section("L2", items)
         k = m.get("knod")
         if k and k["mpps"] > 0.01:
             pk = k["mpps"] * 1e6
-            line += (f"  | a packet: {l2['req'] / pk:.1f} req, "
-                     f"{l2['miss'] / pk:.2f} miss, {l2['mem_rd'] / pk:.2f} mem rd")
-        put(line)
+            section("L2 / packet", [f"{l2['req'] / pk:.1f} req",
+                                    f"{l2['miss'] / pk:6.2f} miss",
+                                    f"{l2['mem_rd'] / pk:6.2f} to memory"])
     elif samp.l2 and samp.l2.err:
-        put(samp.l2.err)
+        section("L2", [samp.l2.err])
     if w:
-        put(f"waves: {w['waves']:.1f} resident  SIMDs used "
-            f"{w['simds_used']}/{w['simds']}  WGPs used "
-            f"{w['wgps_used']}/{w['wgps']}  wave64 {100 * w['wave64_share']:.0f}%  "
-            f"VGPR blocks/wave {w['vgprs']:.1f}  "
-            f"({w['scans']} scans, {w['scan_ms']:.0f} ms each, "
-            f"{w['torn']:.1f} torn reads/scan)")
+        section("waves", [f"{w['waves']:.1f} resident",
+                          f"SIMD {w['simds_used']:3d}/{w['simds']}",
+                          f"WGP {w['wgps_used']:3d}/{w['wgps']}",
+                          f"wave64 {100 * w['wave64_share']:3.0f}%",
+                          f"VGPR blocks {w['vgprs']:4.1f}",
+                          f"[{w['scans']} scans x {w['scan_ms']:.0f} ms, "
+                          f"{w['torn']:.1f} torn]"])
     elif samp.waves:
-        put(f"waves: {samp.waves.err}")
+        section("waves", [samp.waves.err])
     k = m.get("knod")
     if k:
         rows = k["queues"]
         per = [x["per_round"] for x in rows if x["krounds"]]
-        put(f"knod GDA: {k['mpps']:.2f} Mpps over {len(rows)} queues, "
-            f"{k['krounds']:.0f} k rounds/s, {k['per_round']:.1f} packets "
-            f"a round" + (f" (queues {min(per):.0f}..{max(per):.0f})"
-                          if per else ""))
-        line = "  packets/round:"
-        for x in rows:
-            cell = f" q{x['q']} {x['per_round']:.0f}"
-            if len(line) + len(cell) >= W - 1:
-                put(line)
-                line = "                "
-            line += cell
-        put(line)
+        section("knod GDA", [f"{k['mpps']:.2f} Mpps",
+                             f"{len(rows)} queues",
+                             f"{k['krounds']:6.0f} k rounds/s",
+                             f"{k['per_round']:5.1f} packets/round"
+                             + (f" ({min(per):.0f}..{max(per):.0f})"
+                                if per else "")])
+        section("packets/round", [f"q{x['q']:<2} {x['per_round']:3.0f}"
+                                  for x in rows])
     y += 1
 
     s = summarise(dev, w, g, m)
