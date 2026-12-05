@@ -338,10 +338,14 @@ class L2Perf:
         # The counts reach LO/HI only when sampled.
         self._write(REG_CP_PERFMON_CNTL, PERFMON_START | PERFMON_SAMPLE)
         tot = [0] * len(L2_EVENTS)
+        self.per_channel = []
         for inst in range(self.dev.num_tcc):
+            row = []
             for k, reg in enumerate(REG_GL2C_COUNTER):
                 lo, hi = self._read(reg, inst), self._read(reg + 1, inst)
-                tot[k] += lo | (hi & 0xffff) << 32
+                row.append(lo | (hi & 0xffff) << 32)
+                tot[k] += row[-1]
+            self.per_channel.append(row)
         return time.monotonic(), tot
 
     def take(self, gfxclk_mhz=None):
@@ -361,9 +365,14 @@ class L2Perf:
         req = d["hit"] + d["miss"]
         out = {"req": req, "hit_pct": 100 * d["hit"] / req if req else 0.0,
                "miss": d["miss"], "mem_rd": d["mem_rd"],
-               "channels": self.dev.num_tcc, "raw": now[1]}
-        if not any(now[1]):
-            out["check"] = self.check
+               "channels": self.dev.num_tcc, "raw": now[1],
+               "raw_per_channel": self.per_channel, "check": dict(self.check)}
+        try:
+            out["check"]["select_per_channel"] = [
+                [self._read(r, i) & 0x3ff for r in REG_GL2C_SELECT]
+                for i in range(self.dev.num_tcc)]
+        except OSError:
+            pass
         if gfxclk_mhz:
             out["wr_stall_pct"] = 100 * d["wr_stall"] / (
                 gfxclk_mhz * 1e6 * self.dev.num_tcc)
@@ -960,7 +969,7 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                                      f"{l2['mem_rd'] / pk:5.2f}")])
     elif samp.l2 and samp.l2.err:
         section("L2", [samp.l2.err])
-    if l2 and "check" in l2:
+    if l2 and not any(l2["raw"]):
         c = l2["check"]
         section("L2 check", [("counts", "all 0"),
                              ("selects", " ".join(str(s) for s in c["select"])),
