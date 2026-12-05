@@ -63,6 +63,17 @@ AMDGPU_INFO_DEV_INFO = 0x16
 DEV_INFO_SIZE = 440
 DEV_INFO_CU_ACTIVE = 48
 DEV_INFO_CU_BITMAP = 56
+DEV_INFO_NUM_TCC = 252
+
+# GL2C (L2) performance counters: BASE_IDX 1 registers of gc 10.3 and 11,
+# and the events both number alike.  CP_PERFMON_CNTL starts and stops every
+# block's counters; RLC_PERFMON_CLK_CNTL keeps their clock on (gc 10.3).
+REG_CP_PERFMON_CNTL = 0x3808
+REG_RLC_PERFMON_CLK_CNTL = 0x3ce4
+REG_GL2C_SELECT = [0x3b80, 0x3b82, 0x3b84, 0x3b85]
+REG_GL2C_COUNTER = [0x3380, 0x3382, 0x3384, 0x3386]
+PERFMON_RESET, PERFMON_START = 0, 1
+L2_EVENTS = [("hit", 42), ("miss", 43), ("mem_rd", 96), ("wr_stall", 88)]
 
 
 def rd(path, default=None):
@@ -92,7 +103,8 @@ class Device:
         self.bdf = os.path.basename(os.path.realpath(self.sys))
         self.debugfs = self._debugfs()
         self.topo = self._kfd_topology()
-        self.gc_base = self._gc_base()
+        self.gc_bases = self._gc_bases()
+        self.gc_base = self.gc_bases[0] if self.gc_bases else None
 
         t = self.topo
         self.gfx = int(t.get("gfx_target_version", 0))
@@ -107,6 +119,7 @@ class Device:
         self.cu_count = int(t.get("simd_count", 0)) // max(1, self.simd_per_cu)
         if self.gfx < 100000:
             sys.exit(f"knod-top: gfx{self.gfx} - only gfx10 and later")
+        self.num_tcc = 0
         self.cu_active, self.cu_mask = self._cu_masks()
 
     def _cu_masks(self):
@@ -135,6 +148,7 @@ class Device:
             for sa in range(self.sa_per_se):
                 row, col = se % 4, sa + (se // 4) * 2
                 masks[se, sa] = bm[row * 4 + col] if col < 4 else 0
+        self.num_tcc = struct.unpack_from("<I", raw, DEV_INFO_NUM_TCC)[0]
         return struct.unpack_from("<I", raw, DEV_INFO_CU_ACTIVE)[0], masks
 
     def present(self, se, sa, wgp):
@@ -168,9 +182,9 @@ class Device:
                 return props
         return {}
 
-    def _gc_base(self):
+    def _gc_bases(self):
         v = rd(self.sys + "/ip_discovery/die/0/GC/0/base_addr")
-        return int(v.splitlines()[0], 16) if v else None
+        return [int(x, 16) for x in v.splitlines()] if v else []
 
 
 class Smu:
@@ -270,6 +284,94 @@ class KnodGda:
         tr = sum(x["krounds"] for x in rows)
         return {"mpps": tp, "krounds": tr,
                 "per_round": 1e3 * tp / tr if tr else 0.0, "queues": rows}
+
+
+class L2Perf:
+    """The L2's own counters, every channel summed: hits, misses, reads it
+    sends to memory, cycles its writes to memory stall.  It takes the GPU's
+    performance counters - not with rocprof at once - and gives them back
+    on close()."""
+
+    def __init__(self, dev):
+        self.dev, self.err, self.fd, self.last = dev, None, None, None
+        self.saved = {}
+        if dev.debugfs is None or len(dev.gc_bases) < 2 or not dev.num_tcc:
+            self.err = "no debugfs, GC base or L2 channel count"
+            return
+        self.base = dev.gc_bases[1]
+        try:
+            self.fd = os.open(dev.debugfs + "amdgpu_regs", os.O_RDWR)
+            if dev.gfx < 110000:
+                self._keep(REG_RLC_PERFMON_CLK_CNTL, 1)
+            self._keep(REG_CP_PERFMON_CNTL, PERFMON_RESET)
+            for reg, (_, ev) in zip(REG_GL2C_SELECT, L2_EVENTS):
+                self._write(reg, ev)
+            self._write(REG_CP_PERFMON_CNTL, PERFMON_START)
+        except OSError as e:
+            self.err, self.fd = f"L2 counters: {e}", None
+
+    def _pos(self, reg, inst=None):
+        pos = (self.base + reg) * 4
+        if inst is None:
+            # Every SE, SA and instance: 0x3ff in each bank field.
+            return pos | 1 << 62 | 0x3ff << 24 | 0x3ff << 34 | 0x3ff << 44
+        return pos | 1 << 62 | inst << 44
+
+    def _write(self, reg, v):
+        os.pwrite(self.fd, struct.pack("<I", v), self._pos(reg))
+
+    def _read(self, reg, inst):
+        return struct.unpack("<I", os.pread(self.fd, 4, self._pos(reg, inst)))[0]
+
+    def _keep(self, reg, v):
+        self.saved[reg] = struct.unpack(
+            "<I", os.pread(self.fd, 4, (self.base + reg) * 4))[0]
+        self._write(reg, v)
+
+    def _counts(self):
+        tot = [0] * len(L2_EVENTS)
+        for inst in range(self.dev.num_tcc):
+            for k, reg in enumerate(REG_GL2C_COUNTER):
+                lo, hi = self._read(reg, inst), self._read(reg + 1, inst)
+                tot[k] += lo | (hi & 0xffff) << 32
+        return time.monotonic(), tot
+
+    def take(self, gfxclk_mhz=None):
+        if self.fd is None:
+            return None
+        try:
+            now = self._counts()
+        except OSError as e:
+            self.err, self.fd = f"L2 counters: {e}", None
+            return None
+        last, self.last = self.last, now
+        if not last:
+            return None
+        dt = max(1e-6, now[0] - last[0])
+        d = {name: ((b - a) % (1 << 48)) / dt
+             for (name, _), a, b in zip(L2_EVENTS, last[1], now[1])}
+        req = d["hit"] + d["miss"]
+        out = {"req": req, "hit_pct": 100 * d["hit"] / req if req else 0.0,
+               "miss": d["miss"], "mem_rd": d["mem_rd"],
+               "channels": self.dev.num_tcc}
+        if gfxclk_mhz:
+            out["wr_stall_pct"] = 100 * d["wr_stall"] / (
+                gfxclk_mhz * 1e6 * self.dev.num_tcc)
+        return out
+
+    def close(self):
+        if self.fd is None:
+            return
+        try:
+            self._write(REG_CP_PERFMON_CNTL,
+                        self.saved.get(REG_CP_PERFMON_CNTL, PERFMON_RESET))
+            if REG_RLC_PERFMON_CLK_CNTL in self.saved:
+                self._write(REG_RLC_PERFMON_CLK_CNTL,
+                            self.saved[REG_RLC_PERFMON_CLK_CNTL])
+        except OSError:
+            pass
+        os.close(self.fd)
+        self.fd = None
 
 
 class Grbm(threading.Thread):
@@ -597,6 +699,9 @@ class Sampler:
         self.knod = KnodGda(dev)
         if self.knod.ok():
             self.knod.take()
+        self.l2 = L2Perf(dev) if args.l2 else None
+        if self.l2:
+            self.l2.take()
         self.grbm = Grbm(dev) if not args.no_grbm else None
         self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
         self.lock = threading.Lock()
@@ -624,7 +729,16 @@ class Sampler:
         k = self.knod.take()
         if k:
             m["knod"] = k
+        if self.l2:
+            l2 = self.l2.take(m.get("gfxclk"))
+            if l2:
+                m["l2"] = l2
         return w, g, m
+
+    def close(self):
+        self.stop = True
+        if self.l2:
+            self.l2.close()
 
 
 def fmt(v, unit="", none="-"):
@@ -758,6 +872,21 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
              "SDMA", "RLC")) + f"   ({g['samples']} samples)")
     elif samp.grbm:
         put(f"GRBM: {samp.grbm.err}")
+    l2 = m.get("l2")
+    if l2:
+        line = (f"L2 ({l2['channels']} channels): {l2['req'] / 1e9:.2f} G req/s, "
+                f"hit {l2['hit_pct']:.1f}%, miss {l2['miss'] / 1e6:.0f} M/s, "
+                f"reads to memory {l2['mem_rd'] / 1e6:.0f} M/s")
+        if "wr_stall_pct" in l2:
+            line += f", writes to memory stalled {l2['wr_stall_pct']:.1f}%"
+        k = m.get("knod")
+        if k and k["mpps"] > 0.01:
+            pk = k["mpps"] * 1e6
+            line += (f"  | a packet: {l2['req'] / pk:.1f} req, "
+                     f"{l2['miss'] / pk:.2f} miss, {l2['mem_rd'] / pk:.2f} mem rd")
+        put(line)
+    elif samp.l2 and samp.l2.err:
+        put(samp.l2.err)
     if w:
         put(f"waves: {w['waves']:.1f} resident  SIMDs used "
             f"{w['simds_used']}/{w['simds']}  WGPs used "
@@ -907,6 +1036,9 @@ def main():
                     help="wave slots to read per SIMD (all)")
     ap.add_argument("--no-waves", action="store_true")
     ap.add_argument("--no-grbm", action="store_true")
+    ap.add_argument("--l2", action="store_true",
+                    help="L2 counters: takes the GPU's performance counters "
+                         "(not with rocprof at once)")
     ap.add_argument("--keep-gfxoff", action="store_true",
                     help="leave GFXOFF as it is (reads may see zeros)")
     ap.add_argument("--colors", choices=["heat", "grey", "bars"],
@@ -940,7 +1072,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        samp.stop = True
+        samp.close()
         if gfxoff:
             set_gfxoff(dev, True)
 
