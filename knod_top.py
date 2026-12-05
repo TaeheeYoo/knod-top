@@ -866,13 +866,16 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
     LBL = 14
 
     def section(label, items):
-        """A label, then its items two spaces apart - (name, value) pairs or
-        a value alone - wrapped under one another past the screen's width."""
+        """A label, then its items two spaces apart - (name, value) pairs,
+        (name, value, the name's attribute), or a value alone - wrapped under
+        one another past the screen's width."""
         nonlocal y
         pieces = []
         for it in items:
-            k, v = it if isinstance(it, tuple) else ("", it)
-            pieces.append([(k + " ", PAINT.key)] if k else [])
+            it = it if isinstance(it, tuple) else ("", it)
+            k, v = it[0], it[1]
+            ka = it[2] if len(it) > 2 else PAINT.key
+            pieces.append([(k + " ", ka)] if k else [])
             pieces[-1].append((v, PAINT.value))
         lines, cur, width = [], [], 0
         for pc in pieces:
@@ -967,8 +970,8 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                              ("packets/round", f"{k['per_round']:5.1f}"
                               + (f" ({min(per):.0f}..{max(per):.0f})"
                                  if per else ""))])
-        section("packets/round", [(f"q{x['q']:<2}", f"{x['per_round']:3.0f}")
-                                  for x in rows])
+        section("packets/round", [(f"q{x['q']:<2}", f"{x['per_round']:3.0f}",
+                                   PAINT.label) for x in rows])
     y += 1
 
     s = summarise(dev, w, g, m)
