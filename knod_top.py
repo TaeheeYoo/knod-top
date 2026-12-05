@@ -73,6 +73,7 @@ REG_RLC_PERFMON_CLK_CNTL = 0x3ce4
 REG_GL2C_SELECT = [0x3b80, 0x3b82, 0x3b84, 0x3b85]
 REG_GL2C_COUNTER = [0x3380, 0x3382, 0x3384, 0x3386]
 PERFMON_RESET, PERFMON_START = 0, 1
+PERFMON_SAMPLE = 1 << 10        # CP_PERFMON_CNTL.PERFMON_SAMPLE_ENABLE
 L2_EVENTS = [("hit", 42), ("miss", 43), ("mem_rd", 96), ("wr_stall", 88)]
 
 
@@ -294,7 +295,7 @@ class L2Perf:
 
     def __init__(self, dev):
         self.dev, self.err, self.fd, self.last = dev, None, None, None
-        self.saved = {}
+        self.saved, self.check = {}, {}
         if dev.debugfs is None or len(dev.gc_bases) < 2 or not dev.num_tcc:
             self.err = "no debugfs, GC base or L2 channel count"
             return
@@ -307,15 +308,20 @@ class L2Perf:
             for reg, (_, ev) in zip(REG_GL2C_SELECT, L2_EVENTS):
                 self._write(reg, ev)
             self._write(REG_CP_PERFMON_CNTL, PERFMON_START)
+            # What took: the selects of channel 0 and the control, for
+            # when the counts stay 0.
+            self.check = {
+                "select": [self._read(r, 0) & 0x3ff for r in REG_GL2C_SELECT],
+                "cntl": struct.unpack("<I", os.pread(
+                    self.fd, 4, (self.base + REG_CP_PERFMON_CNTL) * 4))[0]}
         except OSError as e:
             self.err, self.fd = f"L2 counters: {e}", None
 
     def _pos(self, reg, inst=None):
-        pos = (self.base + reg) * 4
-        if inst is None:
-            # Every SE, SA and instance: 0x3ff in each bank field.
-            return pos | 1 << 62 | 0x3ff << 24 | 0x3ff << 34 | 0x3ff << 44
-        return pos | 1 << 62 | inst << 44
+        # Every SE and SA (0x3ff in their bank fields), as a block outside
+        # the SEs wants; one instance - an L2 channel - or all of them.
+        pos = (self.base + reg) * 4 | 1 << 62 | 0x3ff << 24 | 0x3ff << 34
+        return pos | (0x3ff if inst is None else inst) << 44
 
     def _write(self, reg, v):
         os.pwrite(self.fd, struct.pack("<I", v), self._pos(reg))
@@ -329,6 +335,8 @@ class L2Perf:
         self._write(reg, v)
 
     def _counts(self):
+        # The counts reach LO/HI only when sampled.
+        self._write(REG_CP_PERFMON_CNTL, PERFMON_START | PERFMON_SAMPLE)
         tot = [0] * len(L2_EVENTS)
         for inst in range(self.dev.num_tcc):
             for k, reg in enumerate(REG_GL2C_COUNTER):
@@ -353,7 +361,9 @@ class L2Perf:
         req = d["hit"] + d["miss"]
         out = {"req": req, "hit_pct": 100 * d["hit"] / req if req else 0.0,
                "miss": d["miss"], "mem_rd": d["mem_rd"],
-               "channels": self.dev.num_tcc}
+               "channels": self.dev.num_tcc, "raw": now[1]}
+        if not any(now[1]):
+            out["check"] = self.check
         if gfxclk_mhz:
             out["wr_stall_pct"] = 100 * d["wr_stall"] / (
                 gfxclk_mhz * 1e6 * self.dev.num_tcc)
@@ -950,6 +960,12 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                                      f"{l2['mem_rd'] / pk:5.2f}")])
     elif samp.l2 and samp.l2.err:
         section("L2", [samp.l2.err])
+    if l2 and "check" in l2:
+        c = l2["check"]
+        section("L2 check", [("counts", "all 0"),
+                             ("selects", " ".join(str(s) for s in c["select"])),
+                             ("CP_PERFMON_CNTL", f"{c['cntl']:#x}"),
+                             ("want", " ".join(str(e) for _, e in L2_EVENTS))])
     if w:
         section("waves", [("resident", f"{w['waves']:.1f}"),
                           ("SIMD", f"{w['simds_used']:3d}/{w['simds']}"),
