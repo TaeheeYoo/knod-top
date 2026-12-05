@@ -976,14 +976,15 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         "  ".join(f"{k:>4}" for k in GRBM_SE_BITS.values()), PAINT.head)
     for i, row in enumerate(s["se"]):
         if not row["present"]:
-            put(f" {i:2d}  harvested")
+            put_cells([(f" {i:2d}", PAINT.label), ("  harvested", PAINT.key)])
             continue
         busy = "  ".join(f"{row.get(k, 0):4.0f}" if k in row else "   -"
                          for k in GRBM_SE_BITS.values())
-        put(f" {i:2d}  {row['occ']:4.0f}  {row['lanes']:6.0f}  "
-            f"{row['stall']:6.0f}  {row['held']:5.0f}  {row['barrier']:5.0f}  "
-            f"{row['infl']:5.0f}  "
-            f"{row['simds_used']:5d}  {busy}")
+        put_cells([(f" {i:2d}", PAINT.label),
+                   (f"  {row['occ']:4.0f}  {row['lanes']:6.0f}  "
+                    f"{row['stall']:6.0f}  {row['held']:5.0f}  "
+                    f"{row['barrier']:5.0f}  {row['infl']:5.0f}  "
+                    f"{row['simds_used']:5d}  {busy}", PAINT.value)])
     y += 1
 
     if w:
@@ -1000,10 +1001,11 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         absent = " " + "-" * (CELL * dev.simd_per_wgp) + " "
         for se in range(dev.num_se):
             if not dev.se_present(se):
-                put(f" SE{se}     harvested")
+                put_cells([(f" SE{se}    ", PAINT.label),
+                           (" harvested", PAINT.key)])
                 continue
             for sa in range(dev.sa_per_se):
-                parts = [(f" SE{se} SA{sa} ", 0)]
+                parts = [(f" SE{se} SA{sa}", PAINT.label), (" ", 0)]
                 for wgp in range(dev.wgp_per_sa):
                     if not dev.present(se, sa, wgp):
                         parts.append((absent + " ", curses.A_DIM))
@@ -1031,7 +1033,9 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         y += 1
         put("waves by owner:  vmid me pipe queue  waves", PAINT.head)
         for (vmid, me, pipe, q), n in w["owners"][:max(0, H - y - 1)]:
-            put(f"                  {vmid:4d} {me:2d} {pipe:4d} {q:5d}  {n:6.1f}")
+            put_cells([(" " * 18, 0),
+                       (f"{vmid:4d} {me:2d} {pipe:4d} {q:5d}  {n:6.1f}",
+                        PAINT.value)])
     scr.refresh()
 
 
