@@ -756,6 +756,11 @@ class Paint:
         self.modes = ["bars"]
         self.mode = "bars"
         self.auto = False
+        # Section labels, item names, their values, table headings.
+        self.label = curses.A_BOLD
+        self.key = 0
+        self.value = curses.A_BOLD
+        self.head = curses.A_UNDERLINE
 
     def setup(self, mono=False, style=None):
         locale.setlocale(locale.LC_ALL, "")
@@ -770,6 +775,13 @@ class Paint:
         except curses.error:
             bg = curses.COLOR_BLACK
         pair = 1
+        for name, fg, extra in (("label", curses.COLOR_CYAN, curses.A_BOLD),
+                                ("value", curses.COLOR_YELLOW, curses.A_BOLD),
+                                ("head", curses.COLOR_CYAN, curses.A_UNDERLINE)):
+            curses.init_pair(pair, fg, bg)
+            setattr(self, name, curses.color_pair(pair) | extra)
+            pair += 1
+        self.key = curses.A_DIM if curses.COLORS >= 16 else 0
         for i in range(len(self.glyphs)):
             fg = BAR_COLORS_256[i] if curses.COLORS >= 256 else \
                 getattr(curses, "COLOR_" + BAR_COLORS_8[i])
@@ -853,24 +865,37 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
 
     LBL = 14
 
-    def section(label, items, attr=0):
-        """A label, then items two spaces apart, wrapped under one another
-        past the screen's width."""
+    def section(label, items):
+        """A label, then its items two spaces apart - (name, value) pairs or
+        a value alone - wrapped under one another past the screen's width."""
         nonlocal y
-        lines, cur = [], ""
+        pieces = []
         for it in items:
-            if cur and LBL + len(cur) + 2 + len(it) >= W - 1:
+            k, v = it if isinstance(it, tuple) else ("", it)
+            pieces.append([(k + " ", PAINT.key)] if k else [])
+            pieces[-1].append((v, PAINT.value))
+        lines, cur, width = [], [], 0
+        for pc in pieces:
+            n = sum(len(s) for s, _ in pc)
+            if cur and LBL + width + 2 + n >= W - 1:
                 lines.append(cur)
-                cur = it
-            else:
-                cur += ("  " if cur else "") + it
+                cur, width = [], 0
+            if cur:
+                cur.append(("  ", 0))
+                width += 2
+            cur += pc
+            width += n
         lines.append(cur)
         for i, line in enumerate(lines):
             if y < H - 1:
                 scr.addnstr(y, 0, (label if not i else "").ljust(LBL), W - 1,
-                            curses.A_BOLD)
-                if W - 1 > LBL:
-                    scr.addnstr(y, LBL, line, W - 1 - LBL, attr)
+                            PAINT.label)
+                x = LBL
+                for s, a in line:
+                    if x >= W - 1:
+                        break
+                    scr.addnstr(y, x, s, W - 1 - x, a)
+                    x += len(s)
             y += 1
 
     def num(v, f, unit="", none="-"):
@@ -878,75 +903,77 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
 
     put(f"knod-top  {dev.card}  {dev.bdf}  gfx{dev.gfx}   "
         f"[{interval:.1f}s{' paused' if paused else ''}]", curses.A_BOLD)
-    section("topology", [f"{dev.num_se} SE x {dev.sa_per_se} SA x "
-                         f"{dev.wgp_per_sa} WGP x {dev.simd_per_wgp} SIMD",
-                         f"{dev.max_waves} waves/SIMD",
-                         f"{fmt(dev.cu_active)} CU active"])
+    section("topology", [("SE x SA x WGP x SIMD",
+                          f"{dev.num_se} x {dev.sa_per_se} x "
+                          f"{dev.wgp_per_sa} x {dev.simd_per_wgp}"),
+                         ("waves/SIMD", f"{dev.max_waves}"),
+                         ("CU active", fmt(dev.cu_active))])
     y += 1
     vram = m.get("vram")
-    section("activity", [f"gfx {num(m.get('gfx_act'), '3d', '%')}",
-                         f"mem(UMC) {num(m.get('umc_act'), '3d', '%')}",
-                         f"{num(m.get('power_w'), '4d', ' W')}",
-                         f"edge {num(m.get('t_edge'), '3.0f', 'C')}",
-                         f"hotspot {num(m.get('t_hot'), '3.0f', 'C')}",
-                         f"mem {num(m.get('t_mem'), '3.0f', 'C')}"])
-    section("clocks", [f"gfx {num(m.get('gfxclk'), '4d', ' MHz')}",
-                       f"soc {num(m.get('socclk'), '4d', ' MHz')}",
-                       f"mem {num(m.get('uclk'), '4d', ' MHz')}",
-                       f"VRAM {vram[0] if vram else '-'} / "
-                       f"{vram[1] if vram else '-'} MiB"])
+    section("activity", [("gfx", num(m.get('gfx_act'), '3d', '%')),
+                         ("mem(UMC)", num(m.get('umc_act'), '3d', '%')),
+                         ("power", num(m.get('power_w'), '3d', ' W')),
+                         ("edge", num(m.get('t_edge'), '3.0f', 'C')),
+                         ("hotspot", num(m.get('t_hot'), '3.0f', 'C')),
+                         ("mem", num(m.get('t_mem'), '3.0f', 'C'))])
+    section("clocks", [("gfx", num(m.get('gfxclk'), '4d', ' MHz')),
+                       ("soc", num(m.get('socclk'), '4d', ' MHz')),
+                       ("mem", num(m.get('uclk'), '4d', ' MHz')),
+                       ("VRAM", f"{vram[0] if vram else '-'} / "
+                                f"{vram[1] if vram else '-'} MiB")])
     if g:
         t = g["top"]
-        section("GRBM busy", [f"{k:<4}{t[k]:4.0f}%" for k in
+        section("GRBM busy", [(f"{k:<4}", f"{t[k]:3.0f}%") for k in
                               ("GUI", "CP", "CPC", "SPI", "TA", "TCP", "EA",
                                "SX", "GDS", "SDMA", "RLC")])
     elif samp.grbm:
         section("GRBM busy", [samp.grbm.err])
     l2 = m.get("l2")
     if l2:
-        items = [f"{l2['req'] / 1e9:.2f} G req/s",
-                 f"hit {l2['hit_pct']:5.1f}%",
-                 f"miss {l2['miss'] / 1e6:6.0f} M/s",
-                 f"to memory {l2['mem_rd'] / 1e6:6.0f} M rd/s"]
+        items = [("requests", f"{l2['req'] / 1e9:.2f} G/s"),
+                 ("hit", f"{l2['hit_pct']:5.1f}%"),
+                 ("miss", f"{l2['miss'] / 1e6:5.0f} M/s"),
+                 ("reads to memory", f"{l2['mem_rd'] / 1e6:5.0f} M/s")]
         if "wr_stall_pct" in l2:
-            items.append(f"write stall {l2['wr_stall_pct']:4.1f}%")
-        items.append(f"({l2['channels']} channels)")
+            items.append(("write stall", f"{l2['wr_stall_pct']:4.1f}%"))
+        items.append(("channels", f"{l2['channels']}"))
         section("L2", items)
         k = m.get("knod")
         if k and k["mpps"] > 0.01:
             pk = k["mpps"] * 1e6
-            section("L2 / packet", [f"{l2['req'] / pk:.1f} req",
-                                    f"{l2['miss'] / pk:6.2f} miss",
-                                    f"{l2['mem_rd'] / pk:6.2f} to memory"])
+            section("L2 / packet", [("requests", f"{l2['req'] / pk:.1f}"),
+                                    ("miss", f"{l2['miss'] / pk:5.2f}"),
+                                    ("reads to memory",
+                                     f"{l2['mem_rd'] / pk:5.2f}")])
     elif samp.l2 and samp.l2.err:
         section("L2", [samp.l2.err])
     if w:
-        section("waves", [f"{w['waves']:.1f} resident",
-                          f"SIMD {w['simds_used']:3d}/{w['simds']}",
-                          f"WGP {w['wgps_used']:3d}/{w['wgps']}",
-                          f"wave64 {100 * w['wave64_share']:3.0f}%",
-                          f"VGPR blocks {w['vgprs']:4.1f}",
-                          f"[{w['scans']} scans x {w['scan_ms']:.0f} ms, "
-                          f"{w['torn']:.1f} torn]"])
+        section("waves", [("resident", f"{w['waves']:.1f}"),
+                          ("SIMD", f"{w['simds_used']:3d}/{w['simds']}"),
+                          ("WGP", f"{w['wgps_used']:3d}/{w['wgps']}"),
+                          ("wave64", f"{100 * w['wave64_share']:3.0f}%"),
+                          ("VGPR blocks", f"{w['vgprs']:4.1f}"),
+                          ("scans", f"{w['scans']} x {w['scan_ms']:.0f} ms"),
+                          ("torn", f"{w['torn']:.1f}")])
     elif samp.waves:
         section("waves", [samp.waves.err])
     k = m.get("knod")
     if k:
         rows = k["queues"]
         per = [x["per_round"] for x in rows if x["krounds"]]
-        section("knod GDA", [f"{k['mpps']:.2f} Mpps",
-                             f"{len(rows)} queues",
-                             f"{k['krounds']:6.0f} k rounds/s",
-                             f"{k['per_round']:5.1f} packets/round"
-                             + (f" ({min(per):.0f}..{max(per):.0f})"
-                                if per else "")])
-        section("packets/round", [f"q{x['q']:<2} {x['per_round']:3.0f}"
+        section("knod GDA", [("throughput", f"{k['mpps']:.2f} Mpps"),
+                             ("queues", f"{len(rows)}"),
+                             ("rounds", f"{k['krounds']:5.0f} k/s"),
+                             ("packets/round", f"{k['per_round']:5.1f}"
+                              + (f" ({min(per):.0f}..{max(per):.0f})"
+                                 if per else ""))])
+        section("packets/round", [(f"q{x['q']:<2}", f"{x['per_round']:3.0f}")
                                   for x in rows])
     y += 1
 
     s = summarise(dev, w, g, m)
     put(" SE  occ%  lanes%  stall%  held%  barr%  infl%  SIMDs  " +
-        "  ".join(f"{k:>4}" for k in GRBM_SE_BITS.values()), curses.A_UNDERLINE)
+        "  ".join(f"{k:>4}" for k in GRBM_SE_BITS.values()), PAINT.head)
     for i, row in enumerate(s["se"]):
         if not row["present"]:
             put(f" {i:2d}  harvested")
@@ -966,7 +993,7 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                  for wgp in range(dev.wgp_per_sa)
                  if dev.present(se, sa, wgp) for k in range(dev.simd_per_wgp)]
         lo, hi = PAINT.span(shown)
-        put_cells([(f"per SIMD, {VIEW_NAMES[view]}  ", curses.A_UNDERLINE)] +
+        put_cells([(f"per SIMD, {VIEW_NAMES[view]}  ", PAINT.head)] +
                   PAINT.legend(lo, hi) +
                   [(f"   [{PAINT.mode}{', auto' if PAINT.auto else ''}] "
                     "v view, c colours, a auto scale", 0)])
@@ -992,7 +1019,7 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         rows = [hist[:32]] + ([hist[32:]] if w["wave64_share"] else [])
         lo, hi = PAINT.span([v for r in rows for v in r])
         put_cells([("lane on share: of all resident waves, those with the "
-                    "lane in EXEC  ", curses.A_UNDERLINE)] +
+                    "lane in EXEC  ", PAINT.head)] +
                   PAINT.legend(lo, hi))
         for n, r in enumerate(rows):
             put_cells([(f" {32 * n:2d}-{32 * n + 31:2d} ", 0)] +
@@ -1002,7 +1029,7 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         put("       " + "".join(f"{i:<{CELL * 8}d}" for i in range(0, 32, 8)),
             curses.A_DIM)
         y += 1
-        put("waves by owner:  vmid me pipe queue  waves", curses.A_UNDERLINE)
+        put("waves by owner:  vmid me pipe queue  waves", PAINT.head)
         for (vmid, me, pipe, q), n in w["owners"][:max(0, H - y - 1)]:
             put(f"                  {vmid:4d} {me:2d} {pipe:4d} {q:5d}  {n:6.1f}")
     scr.refresh()
