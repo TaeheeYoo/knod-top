@@ -94,9 +94,12 @@ SQ_GEN = {
     10: dict(select=0x39c0, counter=0x31c0, ctrl=[0x39e0],
              events=[4, 26, 3, 37, 28, 64, 60, 120]),
     11: dict(select=0x39d0, counter=0x31e4, ctrl=[0x39d8, 0x39e0],
+             vmid=[0x39da, 0x39e2],
              events=[4, 24, 3, 35, 26, 62, 58, 106]),
 }
 SQ_CTRL_CS_EN = 1 << 6
+# gc 11's CTRL2: VMID_EN, every VMID; nothing counts without one.
+SQ_CTRL2_ALL_VMIDS = 0xffff << 1
 
 
 def rd(path, default=None):
@@ -342,6 +345,8 @@ class Perf:
             if self.sq:
                 for reg in self.sq["ctrl"]:
                     self._write(reg, SQ_CTRL_CS_EN)
+                for reg in self.sq.get("vmid", []):
+                    self._write(reg, SQ_CTRL2_ALL_VMIDS)
                 for i, ev in enumerate(self.sq["events"]):
                     self._write(self.sq["select"] + i, ev)
             self._write(REG_CP_PERFMON_CNTL, PERFMON_START)
