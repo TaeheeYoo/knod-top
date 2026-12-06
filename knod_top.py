@@ -76,7 +76,9 @@ MGCG_OVERRIDE_PERFMON_CLOCK = 1 << 10
 REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE = 0x4ed9
 REG_GL2C_SELECT = [0x3b80, 0x3b82, 0x3b84, 0x3b85]
 REG_GL2C_COUNTER = [0x3380, 0x3382, 0x3384, 0x3386]
-PERFMON_RESET, PERFMON_START = 0, 1
+# Never DISABLE_AND_RESET (0): it clears what running waves took at launch,
+# and they count nothing after.  Counts are taken as deltas anyway.
+PERFMON_START, PERFMON_STOP = 1, 2
 PERFMON_SAMPLE = 1 << 10        # CP_PERFMON_CNTL.PERFMON_SAMPLE_ENABLE
 L2_EVENTS = [("hit", 42), ("miss", 43), ("mem_rd", 96), ("wr_stall", 88)]
 # GRBM_COUNT: the GPU clock's cycles, what the others are shares of.
@@ -331,7 +333,7 @@ class Perf:
                            self._plain(REG_RLC_CGTT_MGCG_OVERRIDE) |
                            MGCG_OVERRIDE_PERFMON_CLOCK)
                 self._keep(REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE, 1)
-            self._keep(REG_CP_PERFMON_CNTL, PERFMON_RESET)
+            self._write(REG_CP_PERFMON_CNTL, PERFMON_STOP)
             self._write(REG_GRBM_SELECT, GRBM_COUNT)
             if self.l2:
                 for reg, (_, ev) in zip(REG_GL2C_SELECT, L2_EVENTS):
@@ -452,11 +454,9 @@ class Perf:
         if self.fd is None:
             return
         try:
-            self._write(REG_CP_PERFMON_CNTL,
-                        self.saved.get(REG_CP_PERFMON_CNTL, PERFMON_RESET))
+            self._write(REG_CP_PERFMON_CNTL, PERFMON_STOP)
             for reg, v in self.saved.items():
-                if reg != REG_CP_PERFMON_CNTL:
-                    self._write(reg, v)
+                self._write(reg, v)
         except OSError:
             pass
         os.close(self.fd)
