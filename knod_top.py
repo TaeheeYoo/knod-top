@@ -83,16 +83,14 @@ L2_EVENTS = [("hit", 42), ("miss", 43), ("mem_rd", 96), ("wr_stall", 88)]
 REG_GRBM_SELECT, REG_GRBM_COUNTER, GRBM_COUNT = 0x3840, 0x3040, 0
 # SQ: gc 10.3's SQ_PERFCOUNTERn, gc 11's SQG_PERFCOUNTERn (its SQ ones are
 # 32-bit and local), both 64-bit and per SE, counting compute waves with
-# CS_EN.  CTRL2's FORCE_EN (and on gc 11 every VMID) counts waves whose
-# queue lacks PERFCOUNT_ENABLE too.
+# CS_EN.  A wave takes CS_EN when it launches, so CTRL stays set after
+# exit: waves launched before the first --sq never count.
 SQ_NAMES = ["waves", "wave_cycles", "busy_cycles", "wait_any",
             "wait_inst_any", "insts_valu", "insts_salu", "vmem_cycles"]
 SQ_GEN = {
-    10: dict(select=0x39c0, counter=0x31c0, ctrl=0x39e0, ctrl2=0x39e2,
-             force=1,
+    10: dict(select=0x39c0, counter=0x31c0, ctrl=0x39e0,
              events=[4, 26, 3, 37, 28, 64, 60, 120]),
-    11: dict(select=0x39d0, counter=0x31e4, ctrl=0x39d8, ctrl2=0x39da,
-             force=0x1ffff,
+    11: dict(select=0x39d0, counter=0x31e4, ctrl=0x39d8,
              events=[4, 24, 3, 35, 26, 62, 58, 106]),
 }
 SQ_CTRL_CS_EN = 1 << 6
@@ -339,8 +337,7 @@ class Perf:
                 for reg, (_, ev) in zip(REG_GL2C_SELECT, L2_EVENTS):
                     self._write(reg, ev)
             if self.sq:
-                self._keep(self.sq["ctrl"], SQ_CTRL_CS_EN)
-                self._keep(self.sq["ctrl2"], self.sq["force"])
+                self._write(self.sq["ctrl"], SQ_CTRL_CS_EN)
                 for i, ev in enumerate(self.sq["events"]):
                     self._write(self.sq["select"] + i, ev)
             self._write(REG_CP_PERFMON_CNTL, PERFMON_START)
@@ -1058,6 +1055,9 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         section("counters", [samp.perf.err])
     c = m.get("check")
     if c:
+        if sq and not sq["resident"]:
+            section("SQ", [("no waves counted",
+                            "relaunch them (knod: re-attach) while --sq runs")])
         section("counter check", [("counts", "0 somewhere"),
                                   ("CP_PERFMON_CNTL", f"{c['cntl']:#x}"),
                                   ("cycles", f"{c['cycles']}")])
