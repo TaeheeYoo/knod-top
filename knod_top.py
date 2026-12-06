@@ -65,42 +65,60 @@ DEV_INFO_CU_ACTIVE = 48
 DEV_INFO_CU_BITMAP = 56
 DEV_INFO_NUM_TCC = 252
 
-# GL2C (L2) performance counters: BASE_IDX 1 registers of gc 10.3 and 11,
-# and the events both number alike.  CP_PERFMON_CNTL starts and stops every
-# block's counters; RLC_PERFMON_CLK_CNTL keeps their clock on (gc 10.3).
+# Performance counters: BASE_IDX 1 registers of gc 10.3 and 11.
+# CP_PERFMON_CNTL starts and stops every block's counters;
+# RLC_PERFMON_CLK_CNTL keeps their clock on (gc 10.3), gc 11 overrides its
+# gating instead.
 REG_CP_PERFMON_CNTL = 0x3808
 REG_RLC_PERFMON_CLK_CNTL = 0x3ce4
-# gc 11 keeps the counters' clock on by overriding its gating instead.
 REG_RLC_CGTT_MGCG_OVERRIDE = 0x4c48
 MGCG_OVERRIDE_PERFMON_CLOCK = 1 << 10
 REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE = 0x4ed9
-REG_GL2C_SELECT = [0x3b80, 0x3b82, 0x3b84, 0x3b85]
-REG_GL2C_COUNTER = [0x3380, 0x3382, 0x3384, 0x3386]
 # Never DISABLE_AND_RESET (0): it clears what running waves took at launch,
 # and they count nothing after.  Counts are taken as deltas anyway.
 PERFMON_START, PERFMON_STOP = 1, 2
 PERFMON_SAMPLE = 1 << 10        # CP_PERFMON_CNTL.PERFMON_SAMPLE_ENABLE
-L2_EVENTS = [("hit", 42), ("miss", 43), ("mem_rd", 96), ("wr_stall", 88)]
 # GRBM_COUNT: the GPU clock's cycles, what the others are shares of.
 REG_GRBM_SELECT, REG_GRBM_COUNTER, GRBM_COUNT = 0x3840, 0x3040, 0
-# SQ: gc 10.3's SQ_PERFCOUNTERn, gc 11's SQG_PERFCOUNTERn (its SQ ones are
-# 32-bit and local), both 64-bit and per SE, counting compute waves with
-# CS_EN - on gc 11 the SQG's and the SQs' in the WGPs, where waves launch.
-# A wave takes CS_EN when it launches, so CTRL stays set after
-# exit: waves launched before the first --sq never count.
-SQ_NAMES = ["waves", "wave_cycles", "busy_cycles", "wait_any",
-            "wait_inst_any", "insts_valu", "insts_salu", "vmem_cycles"]
-SQ_GEN = {
-    10: dict(select=0x39c0, counter=0x31c0, ctrl=[0x39e0],
-             events=[4, 26, 3, 37, 28, 64, 60, 120]),
-    11: dict(select=0x39d0, counter=0x31e4, ctrl=[0x39d8, 0x39e0],
-             vmid=[0x39da, 0x39e2],
-             events=[4, 24, 3, 35, 26, 62, 58, 106]),
+# Each block: its counters' SELECT and LO registers, which instances to sum
+# ("cu": every present CU of every SA, "sa": @n per SA, "se": one per SE,
+# "tcc": one per L2 channel) and its events, gc 10.3 and gc 11, from
+# GPUPerfAPI and rocprofiler.  A wave's requests count only if it launched
+# with SQ CS_EN set (and on gc 11 its queue has PERFCOUNT_ENABLE).
+# GCEA's IO requests are those to system memory; the MALL (Infinity Cache)
+# sits in the data fabric, out of GC's reach.
+BLOCKS = {
+    "l0": dict(select=[0x3b40, 0x3b42, 0x3b44],
+               counter=[0x3340, 0x3342, 0x3344], inst="cu",
+               names=["req", "miss", "ta_stall"],
+               events={10: [9, 18, 36], 11: [9, 17, 39]}),
+    "l1": dict(select=[0x3ba0, 0x3ba2], counter=[0x33a0, 0x33a2],
+               inst="sa", n=4, names=["req", "miss"],
+               events={10: [14, 18], 11: [14, 18]}),
+    "l2": dict(select=[0x3b80, 0x3b82, 0x3b84, 0x3b85],
+               counter=[0x3380, 0x3382, 0x3384, 0x3386], inst="tcc",
+               names=["hit", "miss", "mem_rd", "mem_wr"],
+               events={10: [42, 43, 96, 83], 11: [42, 43, 96, 83]}),
+    "ea": dict(select=[0x3a00], counter=[0x3260], inst="tcc",
+               names=["io"], events={10: [57], 11: [57]}),
+    # gc 10.3's SQ_PERFCOUNTERn, gc 11's SQG_PERFCOUNTERn, both per SE.
+    "sq": dict(select=[0x39c0 + i for i in range(8)],
+               counter=[0x31c0 + 2 * i for i in range(8)], inst="se",
+               names=["waves", "wave_cycles", "busy_cycles", "wait_any",
+                      "wait_inst_any", "insts_valu", "insts_salu",
+                      "vmem_cycles"],
+               events={10: [4, 26, 3, 37, 28, 64, 60, 120],
+                       11: [4, 24, 3, 35, 26, 62, 58, 106]},
+               gc11=dict(select=[0x39d0 + i for i in range(8)],
+                         counter=[0x31e4 + 2 * i for i in range(8)])),
 }
+# SQ CS_EN, which a wave takes when it launches: set, and left set on exit,
+# so that waves launched once knod-top has run count.  On gc 11 both the
+# SQG's and the WGPs' SQs', and their CTRL2 VMID_EN for every VMID.
+SQ_CTRL = {10: [0x39e0], 11: [0x39d8, 0x39e0]}
 SQ_CTRL_CS_EN = 1 << 6
-# gc 11's CTRL2: VMID_EN, every VMID; nothing counts without one.
+SQ_CTRL2 = {10: [], 11: [0x39da, 0x39e2]}
 SQ_CTRL2_ALL_VMIDS = 0xffff << 1
-
 
 def rd(path, default=None):
     try:
@@ -314,23 +332,28 @@ class KnodGda:
 
 class Perf:
     """The GPU's own performance counters, through debugfs amdgpu_regs:
-    the L2's, every channel summed - hits, misses, reads it sends to memory,
-    cycles its writes to memory stall - and the SQ's, every SE summed, with
-    GRBM_COUNT for the clock.  It takes the counters, which rocprof would
-    want too, and gives them back on close()."""
+    each block of BLOCKS summed over its instances, with GRBM_COUNT for the
+    clock.  It takes the counters, which rocprof would want too, and gives
+    the clocks it changed back on close()."""
 
-    def __init__(self, dev, l2=True, sq=True):
+    def __init__(self, dev):
         self.dev, self.err, self.fd, self.last = dev, None, None, None
         self.saved, self.check = {}, {}
-        self.l2 = l2 and dev.num_tcc > 0
-        self.sq = SQ_GEN.get(11 if dev.gfx >= 110000 else 10) if sq else None
+        self.gen = 11 if dev.gfx >= 110000 else 10
+        self.blocks = {}
+        for name, b in BLOCKS.items():
+            b = dict(b, **b.get(f"gc{self.gen}", {}))
+            b["events"] = b["events"][self.gen]
+            b["where"] = self._instances(b)
+            if b["where"]:
+                self.blocks[name] = b
         if dev.debugfs is None or len(dev.gc_bases) < 2:
             self.err = "no debugfs or GC base"
             return
         self.base = dev.gc_bases[1]
         try:
             self.fd = os.open(dev.debugfs + "amdgpu_regs", os.O_RDWR)
-            if dev.gfx < 110000:
+            if self.gen == 10:
                 self._keep(REG_RLC_PERFMON_CLK_CNTL, 1)
             else:
                 self._keep(REG_RLC_CGTT_MGCG_OVERRIDE,
@@ -339,49 +362,60 @@ class Perf:
                 self._keep(REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE, 1)
             self._write(REG_CP_PERFMON_CNTL, PERFMON_STOP)
             self._write(REG_GRBM_SELECT, GRBM_COUNT)
-            if self.l2:
-                for reg, (_, ev) in zip(REG_GL2C_SELECT, L2_EVENTS):
+            for reg in SQ_CTRL[self.gen]:
+                self._write(reg, SQ_CTRL_CS_EN)
+            for reg in SQ_CTRL2[self.gen]:
+                self._write(reg, SQ_CTRL2_ALL_VMIDS)
+            for b in self.blocks.values():
+                for reg, ev in zip(b["select"], b["events"]):
                     self._write(reg, ev)
-            if self.sq:
-                for reg in self.sq["ctrl"]:
-                    self._write(reg, SQ_CTRL_CS_EN)
-                for reg in self.sq.get("vmid", []):
-                    self._write(reg, SQ_CTRL2_ALL_VMIDS)
-                for i, ev in enumerate(self.sq["events"]):
-                    self._write(self.sq["select"] + i, ev)
             self._write(REG_CP_PERFMON_CNTL, PERFMON_START)
             self.check = {"cntl": self._plain(REG_CP_PERFMON_CNTL),
                           "clock": {hex(r): f"{self._plain(r):#x}"
-                                    for r in self.saved
-                                    if r != REG_CP_PERFMON_CNTL}}
-            if self.l2:
-                self.check["l2_select"] = [self._read(r, inst=0) & 0x3ff
-                                           for r in REG_GL2C_SELECT]
-            if self.sq:
-                self.check["sq_select"] = [
-                    self._read(self.sq["select"] + i, se=0) & 0x1ff
-                    for i in range(len(SQ_NAMES))]
+                                    for r in self.saved}}
+            for name, b in self.blocks.items():
+                self.check[name + "_select"] = [
+                    self._read(r, *b["where"][0]) & 0x3ff for r in b["select"]]
         except OSError as e:
             self.err, self.fd = f"counters: {e}", None
 
-    def _pos(self, reg, se=None, inst=None):
-        # Every SE, SA and instance (0x3ff in each bank field) unless one
-        # is named: an SE for the SQ's, an instance - an L2 channel - for
-        # the L2's, which sit outside the SEs.
-        pos = (self.base + reg) * 4 | 1 << 62 | 0x3ff << 34
+    def _instances(self, b):
+        """(se, sa, instance) of each instance to read; None broadcasts."""
+        d = self.dev
+        if b["inst"] == "tcc":
+            return [(None, None, i) for i in range(d.num_tcc)]
+        if b["inst"] == "se":
+            return [(se, None, None) for se in range(d.num_se)
+                    if d.se_present(se)]
+        out = []
+        for se in range(d.num_se):
+            for sa in range(d.sa_per_se):
+                if b["inst"] == "sa":
+                    if any(d.present(se, sa, w) for w in range(d.wgp_per_sa)):
+                        out += [(se, sa, i) for i in range(b["n"])]
+                    continue
+                for w in range(d.wgp_per_sa):
+                    if d.present(se, sa, w):
+                        out += [(se, sa, 2 * w), (se, sa, 2 * w + 1)]
+        return out
+
+    def _pos(self, reg, se=None, sa=None, inst=None):
+        # 0x3ff in a bank field broadcasts: every SE, SA or instance.
+        pos = (self.base + reg) * 4 | 1 << 62
         pos |= (0x3ff if se is None else se) << 24
+        pos |= (0x3ff if sa is None else sa) << 34
         return pos | (0x3ff if inst is None else inst) << 44
 
     def _write(self, reg, v):
         os.pwrite(self.fd, struct.pack("<I", v), self._pos(reg))
 
-    def _read(self, reg, se=None, inst=None):
+    def _read(self, reg, se=None, sa=None, inst=None):
         return struct.unpack(
-            "<I", os.pread(self.fd, 4, self._pos(reg, se, inst)))[0]
+            "<I", os.pread(self.fd, 4, self._pos(reg, se, sa, inst)))[0]
 
-    def _read64(self, reg, se=None, inst=None):
-        return self._read(reg, se, inst) | \
-            (self._read(reg + 1, se, inst) & 0xffff) << 32
+    def _read64(self, reg, *where):
+        return self._read(reg, *where) | \
+            (self._read(reg + 1, *where) & 0xffff) << 32
 
     def _plain(self, reg):
         return struct.unpack("<I", os.pread(self.fd, 4,
@@ -395,17 +429,14 @@ class Perf:
         # The counts reach LO/HI only when sampled.
         self._write(REG_CP_PERFMON_CNTL, PERFMON_START | PERFMON_SAMPLE)
         c = {"grbm": self._read64(REG_GRBM_COUNTER)}
-        if self.l2:
-            c["l2"] = [[self._read64(reg, inst=i) for reg in REG_GL2C_COUNTER]
-                       for i in range(self.dev.num_tcc)]
-        if self.sq:
-            c["sq"] = [[self._read64(self.sq["counter"] + 2 * i, se=s)
-                        for i in range(len(SQ_NAMES))]
-                       for s in range(self.dev.num_se)]
+        for name, b in self.blocks.items():
+            c[name] = [sum(self._read64(reg, *w) for w in b["where"])
+                       for reg in b["counter"]]
         return time.monotonic(), c
 
     def take(self):
-        """{"l2": ..., "sq": ...} for the window since the last call."""
+        """Each block's counts a second, and what follows from them, for
+        the window since the last call."""
         if self.fd is None:
             return {}
         try:
@@ -418,42 +449,47 @@ class Perf:
             return {}
         dt = max(1e-6, now[0] - last[0])
         W = 1 << 48
+        cycles = (now[1]["grbm"] - last[1]["grbm"]) % W
+        raw, rate = {}, {}
+        for name, b in self.blocks.items():
+            raw[name] = [(n - o) % W for o, n in zip(last[1][name],
+                                                     now[1][name])]
+            rate[name] = {k: v / dt for k, v in zip(b["names"], raw[name])}
+        out = {"raw": raw}
 
-        def delta(a, b):
-            return (b - a) % W
+        def hit(req, miss):
+            return 100 * (req - miss) / req if req > 0 else 0.0
 
-        cycles = delta(last[1]["grbm"], now[1]["grbm"])
-        out = {}
-        if self.l2:
-            per = [[delta(a, b) for a, b in zip(ra, rb)]
-                   for ra, rb in zip(last[1]["l2"], now[1]["l2"])]
-            tot = [sum(col) for col in zip(*per)]
-            d = {n: v / dt for (n, _), v in zip(L2_EVENTS, tot)}
-            req = d["hit"] + d["miss"]
-            out["l2"] = {"req": req,
-                         "hit_pct": 100 * d["hit"] / req if req else 0.0,
-                         "miss": d["miss"], "mem_rd": d["mem_rd"],
-                         "channels": self.dev.num_tcc,
-                         "wr_stall_pct": 100 * tot[3] /
-                         (cycles * self.dev.num_tcc) if cycles else 0.0,
-                         "raw_per_channel": per}
-        if self.sq:
-            per = [[delta(a, b) for a, b in zip(ra, rb)]
-                   for ra, rb in zip(last[1]["sq"], now[1]["sq"])]
-            s = dict(zip(SQ_NAMES, (sum(col) for col in zip(*per))))
-            wc = s["wave_cycles"]
+        if "l0" in rate:
+            r = rate["l0"]
+            n = len(self.blocks["l0"]["where"])
+            out["l0"] = {"req": r["req"], "hit_pct": hit(r["req"], r["miss"]),
+                         "ta_stall_pct": 100 * raw["l0"][2] / (cycles * n)
+                         if cycles else 0.0}
+        if "l1" in rate:
+            r = rate["l1"]
+            out["l1"] = {"req": r["req"], "hit_pct": hit(r["req"], r["miss"])}
+        if "l2" in rate:
+            r = rate["l2"]
+            req = r["hit"] + r["miss"]
+            out["l2"] = {"req": req, "hit_pct": hit(req, r["miss"]),
+                         "mem_rd": r["mem_rd"], "mem_wr": r["mem_wr"],
+                         "channels": self.dev.num_tcc}
+        if "ea" in rate:
+            out["ea"] = {"io": rate["ea"]["io"]}
+        if "sq" in rate:
+            s, n = rate["sq"], len(self.blocks["sq"]["where"])
+            wc = raw["sq"][1]
             out["sq"] = {
-                "waves_launched": s["waves"] / dt,
+                "waves_launched": s["waves"],
                 "resident": wc / cycles if cycles else 0.0,
-                "wait_pct": 100 * s["wait_any"] / wc if wc else 0.0,
-                "wait_issue_pct": 100 * s["wait_inst_any"] / wc if wc else 0.0,
-                "busy_pct": 100 * s["busy_cycles"] /
-                (cycles * self.dev.num_se) if cycles else 0.0,
-                "valu": s["insts_valu"] / dt, "salu": s["insts_salu"] / dt,
-                "vmem_cycles": s["vmem_cycles"] / dt,
-                "raw_per_se": per}
-        if not any(out.get("l2", {}).get("raw_per_channel", [[1]])[0]) or \
-           (self.sq and not s["wave_cycles"]):
+                "wait_pct": 100 * raw["sq"][3] / wc if wc else 0.0,
+                "wait_issue_pct": 100 * raw["sq"][4] / wc if wc else 0.0,
+                "busy_pct": 100 * raw["sq"][2] / (cycles * n)
+                if cycles else 0.0,
+                "valu": s["insts_valu"], "salu": s["insts_salu"],
+                "vmem_cycles": s["vmem_cycles"]}
+        if any(not any(v) for v in raw.values()):
             out["check"] = dict(self.check, cycles=cycles)
         return out
 
@@ -795,8 +831,7 @@ class Sampler:
         self.knod = KnodGda(dev)
         if self.knod.ok():
             self.knod.take()
-        self.perf = Perf(dev, args.l2, args.sq) if args.l2 or args.sq \
-            else None
+        self.perf = Perf(dev)
         if self.perf:
             self.perf.take()
         self.grbm = Grbm(dev) if not args.no_grbm else None
@@ -1026,24 +1061,20 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                                "SX", "GDS", "SDMA", "RLC")])
     elif samp.grbm:
         section("GRBM busy", [samp.grbm.err])
-    l2 = m.get("l2")
+    caches = [(lvl.upper(), f"{c['req'] / 1e9:5.2f} G/s {c['hit_pct']:3.0f}% hit")
+              for lvl in ("l0", "l1", "l2") for c in [m.get(lvl)] if c]
+    if "l0" in m:
+        caches.append(("L0 TA stall", f"{m['l0']['ta_stall_pct']:4.1f}%"))
+    if caches:
+        section("caches", caches)
+    l2, ea, sq = m.get("l2"), m.get("ea"), m.get("sq")
     if l2:
-        items = [("requests", f"{l2['req'] / 1e9:.2f} G/s"),
-                 ("hit", f"{l2['hit_pct']:5.1f}%"),
-                 ("miss", f"{l2['miss'] / 1e6:5.0f} M/s"),
-                 ("reads to memory", f"{l2['mem_rd'] / 1e6:5.0f} M/s")]
-        if "wr_stall_pct" in l2:
-            items.append(("write stall", f"{l2['wr_stall_pct']:4.1f}%"))
-        items.append(("channels", f"{l2['channels']}"))
-        section("L2", items)
-        k = m.get("knod")
-        if k and k["mpps"] > 0.01:
-            pk = k["mpps"] * 1e6
-            section("L2 / packet", [("requests", f"{l2['req'] / pk:.1f}"),
-                                    ("miss", f"{l2['miss'] / pk:5.2f}"),
-                                    ("reads to memory",
-                                     f"{l2['mem_rd'] / pk:5.2f}")])
-    sq = m.get("sq")
+        mem = [("reads", f"{l2['mem_rd'] / 1e6:5.0f} M/s"),
+               ("writes", f"{l2['mem_wr'] / 1e6:5.0f} M/s")]
+        if ea:
+            mem.append(("system memory", f"{ea['io'] / 1e6:5.0f} M/s"))
+        mem.append(("L2 channels", f"{l2['channels']}"))
+        section("memory", mem)
     if sq:
         section("SQ", [("resident", f"{sq['resident']:.1f}"),
                        ("waiting", f"{sq['wait_pct']:4.1f}%"),
@@ -1051,23 +1082,32 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
                        ("busy", f"{sq['busy_pct']:4.1f}%"),
                        ("VALU", f"{sq['valu'] / 1e9:.2f} G/s"),
                        ("SALU", f"{sq['salu'] / 1e9:.2f} G/s")])
-        k = m.get("knod")
-        if k and k["mpps"] > 0.01:
-            pk = k["mpps"] * 1e6
-            section("SQ / packet", [("VALU", f"{sq['valu'] / pk:.1f}"),
-                                    ("SALU", f"{sq['salu'] / pk:.1f}"),
-                                    ("VMEM cycles",
-                                     f"{sq['vmem_cycles'] / pk:.1f}")])
+    k = m.get("knod")
+    if k and k["mpps"] > 0.01 and (caches or sq):
+        pk = k["mpps"] * 1e6
+        per = [(lvl.upper(), f"{m[lvl]['req'] / pk:.1f}")
+               for lvl in ("l0", "l1", "l2") if lvl in m]
+        if l2:
+            per += [("mem rd", f"{l2['mem_rd'] / pk:.1f}"),
+                    ("mem wr", f"{l2['mem_wr'] / pk:.1f}")]
+        if ea:
+            per.append(("sys", f"{ea['io'] / pk:.1f}"))
+        if sq:
+            per += [("VALU", f"{sq['valu'] / pk:.1f}"),
+                    ("SALU", f"{sq['salu'] / pk:.1f}"),
+                    ("VMEM cyc", f"{sq['vmem_cycles'] / pk:.1f}")]
+        section("per packet", per)
     if samp.perf and samp.perf.err:
         section("counters", [samp.perf.err])
     c = m.get("check")
     if c:
+        zero = [n.upper() for n, v in m.get("raw", {}).items() if not any(v)]
+        section("counter check", [("all 0", " ".join(zero)),
+                                  ("CP_PERFMON_CNTL", f"{c['cntl']:#x}")])
         if sq and not sq["resident"]:
-            section("SQ", [("no waves counted",
-                            "relaunch them (knod: re-attach) while --sq runs")])
-        section("counter check", [("counts", "0 somewhere"),
-                                  ("CP_PERFMON_CNTL", f"{c['cntl']:#x}"),
-                                  ("cycles", f"{c['cycles']}")])
+            section("", [("no waves counted",
+                          "relaunch them (knod: re-attach) with knod-top "
+                          "running once")])
     if w:
         section("waves", [("resident", f"{w['waves']:.1f}"),
                           ("SIMD", f"{w['simds_used']:3d}/{w['simds']}"),
@@ -1220,12 +1260,6 @@ def main():
                     help="wave slots to read per SIMD (all)")
     ap.add_argument("--no-waves", action="store_true")
     ap.add_argument("--no-grbm", action="store_true")
-    ap.add_argument("--l2", action="store_true",
-                    help="L2 counters: takes the GPU's performance counters "
-                         "(not with rocprof at once)")
-    ap.add_argument("--sq", action="store_true",
-                    help="SQ counters (waves' cycles, waiting, instructions); "
-                         "a queue counts only with PERFCOUNT_ENABLE")
     ap.add_argument("--keep-gfxoff", action="store_true",
                     help="leave GFXOFF as it is (reads may see zeros)")
     ap.add_argument("--colors", choices=["heat", "grey", "bars"],
