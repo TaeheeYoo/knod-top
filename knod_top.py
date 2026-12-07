@@ -88,13 +88,22 @@ REG_GRBM_SELECT, REG_GRBM_COUNTER, GRBM_COUNT = 0x3840, 0x3040, 0
 # GCEA's IO requests are those to system memory; the MALL (Infinity Cache)
 # sits in the data fabric, out of GC's reach.
 BLOCKS = {
-    "l0": dict(select=[0x3b40, 0x3b42, 0x3b44],
-               counter=[0x3340, 0x3342, 0x3344], inst="cu",
-               names=["req", "miss", "ta_stall"],
-               events={10: [9, 18, 36], 11: [9, 17, 39]}),
-    "l1": dict(select=[0x3ba0, 0x3ba2], counter=[0x33a0, 0x33a2],
-               inst="sa", n=4, names=["req", "miss"],
-               events={10: [14, 18], 11: [14, 18]}),
+    # TCP_LATENCY: cycles summed over the vector memory instructions the
+    # L0 takes from the TA (TA_REQ), each from entering to leaving - the
+    # whole path, misses down to memory included.  gc 11's numbers are
+    # soc21_enum.h's less one past REQ, as GPUPerfAPI has them; gc 10.3's
+    # TCP_LATENCY is the event before TCP_TA_REQ_STALL there too (36), a
+    # guess.
+    "l0": dict(select=[0x3b40, 0x3b42, 0x3b44, 0x3b45],
+               counter=[0x3340, 0x3342, 0x3344, 0x3346], inst="cu",
+               names=["req", "miss", "latency", "ta_req"],
+               events={10: [9, 18, 35, 2], 11: [9, 17, 38, 2]}),
+    # GL2_REQ_READ_LATENCY: cycles summed over the reads the L1 sends the
+    # L2 (GL2_REQ_READ), each until its data is back: the L2 and below.
+    "l1": dict(select=[0x3ba0, 0x3ba2, 0x3ba3, 0x3ba4],
+               counter=[0x33a0, 0x33a2, 0x33a4, 0x33a6],
+               inst="sa", n=4, names=["req", "miss", "l2_latency", "l2_rd"],
+               events={10: [14, 18, 8, 4], 11: [14, 18, 8, 4]}),
     "l2": dict(select=[0x3b80, 0x3b82, 0x3b84, 0x3b85],
                counter=[0x3380, 0x3382, 0x3384, 0x3386], inst="tcc",
                names=["hit", "miss", "mem_rd", "mem_wr"],
@@ -462,13 +471,14 @@ class Perf:
 
         if "l0" in rate:
             r = rate["l0"]
-            n = len(self.blocks["l0"]["where"])
             out["l0"] = {"req": r["req"], "hit_pct": hit(r["req"], r["miss"]),
-                         "ta_stall_pct": 100 * raw["l0"][2] / (cycles * n)
-                         if cycles else 0.0}
+                         "latency_cycles": r["latency"] / r["ta_req"]
+                         if r["ta_req"] else 0.0}
         if "l1" in rate:
             r = rate["l1"]
-            out["l1"] = {"req": r["req"], "hit_pct": hit(r["req"], r["miss"])}
+            out["l1"] = {"req": r["req"], "hit_pct": hit(r["req"], r["miss"]),
+                         "l2_latency_cycles": r["l2_latency"] / r["l2_rd"]
+                         if r["l2_rd"] else 0.0}
         if "l2" in rate:
             r = rate["l2"]
             req = r["hit"] + r["miss"]
@@ -1063,10 +1073,21 @@ def draw(scr, dev, samp, w, g, m, view, interval, paused):
         section("GRBM busy", [samp.grbm.err])
     caches = [(lvl.upper(), f"{c['req'] / 1e9:5.2f} G/s {c['hit_pct']:3.0f}% hit")
               for lvl in ("l0", "l1", "l2") for c in [m.get(lvl)] if c]
-    if "l0" in m:
-        caches.append(("L0 TA stall", f"{m['l0']['ta_stall_pct']:4.1f}%"))
     if caches:
         section("caches", caches)
+    lat = []
+    mhz = m.get("gfxclk")
+
+    def cyc(c):
+        return f"{c:5.0f} cyc" + (f" {1e3 * c / mhz:5.0f} ns" if mhz else "")
+
+    if "l0" in m:
+        lat.append(("vector memory (L0 in to out)",
+                    cyc(m["l0"]["latency_cycles"])))
+    if "l1" in m:
+        lat.append(("L1 read from L2", cyc(m["l1"]["l2_latency_cycles"])))
+    if lat:
+        section("latency", lat)
     l2, ea, sq = m.get("l2"), m.get("ea"), m.get("sq")
     if l2:
         mem = [("reads", f"{l2['mem_rd'] / 1e6:5.0f} M/s"),
