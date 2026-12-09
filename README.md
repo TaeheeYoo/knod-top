@@ -8,7 +8,9 @@ sudo ./knod_top.py            # curses view
 sudo ./knod_top.py --json -n 5 -i 2   # five 2 s windows as JSON lines
 ```
 
-The tool needs root, because it reads debugfs. gfx10 and later are supported (RDNA2, RDNA3). ROCm is not needed.
+The tool needs root, because it reads debugfs. gfx10 and gfx11 are supported (RDNA2, RDNA3). ROCm is not needed.
+
+On gfx12 (RDNA4) only the SMU and knod lines show: reading a running wave through debugfs cuts it off from memory there, and with the wave scan and the counters running a 9060 XT took the machine down. Do not read gfx12 waves through debugfs while knod runs.
 
 ## Sources
 

@@ -841,11 +841,17 @@ class Sampler:
         self.knod = KnodGda(dev)
         if self.knod.ok():
             self.knod.take()
-        self.perf = Perf(dev)
+        # gfx12: reading a running wave through debugfs cuts it off from
+        # memory, and on a 9060 XT knod-top running brought the machine
+        # down; the counters' and GRBM's registers are gfx10.3/11's.  SMU
+        # and knod only, until gfx12 is done properly.
+        gfx12 = dev.gfx >= 120000
+        self.perf = Perf(dev) if not gfx12 else None
         if self.perf:
             self.perf.take()
-        self.grbm = Grbm(dev) if not args.no_grbm else None
-        self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
+        self.grbm = Grbm(dev) if not args.no_grbm and not gfx12 else None
+        self.waves = Waves(dev, args.max_waves) \
+            if not args.no_waves and not gfx12 else None
         self.lock = threading.Lock()
         self.stop = False
         if self.grbm and self.grbm.ok:
