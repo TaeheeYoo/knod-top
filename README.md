@@ -10,7 +10,7 @@ sudo ./knod_top.py --json -n 5 -i 2   # five 2 s windows as JSON lines
 
 The tool needs root, because it reads debugfs. gfx10 and gfx11 are supported (RDNA2, RDNA3). ROCm is not needed.
 
-On gfx12 (RDNA4) there are no GRBM or counter lines yet: their registers are gfx10.3's and gfx11's, and with them on a 9060 XT went down. No waves either: reading a running gfx12 wave at all - `amdgpu_wave`, or register by register through `amdgpu_regs` - cuts it off from memory (knod's engine fell from 98 Mpps to 20 and would not stop). `--gfx12-waves` scans them anyway, register by register, to look into that. Do not read gfx12 waves while knod runs.
+On gfx12 (RDNA4) there are no GRBM or counter lines yet: their registers are gfx10.3's and gfx11's, and with them on a 9060 XT went down. Reading a running gfx12 wave's registers at all - `amdgpu_wave`, or one by one through `amdgpu_regs` - cuts it off from memory (knod's engine fell from 98 Mpps to 20 and would not stop). So on gfx12 knod-top halts every wave for the scan, as umr does (`SQ_CMD` SETHALT, broadcast), reads STATUS, PC, EXEC, HW_ID1, HW_ID2, GPR_ALLOC and IB_STS one by one through `amdgpu_regs`, and resumes them: once a second, since the waves stand still while it reads. Halted, a wave's PC does not move, so stall and held are not shown there, nor barrier, which gfx12's STATUS does not have. Do not use `amdgpu_wave` on gfx12 while knod runs.
 
 ## Sources
 

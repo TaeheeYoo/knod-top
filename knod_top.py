@@ -66,9 +66,11 @@ DEV_INFO_CU_BITMAP = 56
 DEV_INFO_NUM_TCC = 252
 
 # gfx12's wave registers, through SQ_IND (GC, BASE_IDX 0): STATUS, then
-# PC, EXEC, HW_ID1, HW_ID2, GPR_ALLOC and IB_STS - those of what amdgpu_wave
-# reads that leave a running wave alone.
-SQ_IND_INDEX, SQ_IND_DATA = 0x1118, 0x1119
+# PC, EXEC, HW_ID1, HW_ID2, GPR_ALLOC and IB_STS.  Read from a running
+# gfx12 wave, any of them cuts it off from memory; so the waves are halted
+# for the scan, as umr does: SQ_CMD SETHALT broadcast, then resumed.
+SQ_IND_INDEX, SQ_IND_DATA, SQ_CMD = 0x1118, 0x1119, 0x111b
+SQ_CMD_SETHALT, SQ_CMD_BROADCAST, SQ_CMD_DATA = 1, 1 << 4, 8
 SQ12_STATUS = 0x102
 SQ12_REGS = [0x140, 0x141, 0x27e, 0x27f, 0x117, 0x118, 0x105, 0x107]
 
@@ -663,9 +665,25 @@ class Waves:
         return ((se * d.sa_per_se + sa) * d.wgp_per_sa + wgp) * \
             d.simd_per_wgp + simd
 
+    def _halt(self, on):
+        bank = 1 << 62 | 0x3ff << 24 | 0x3ff << 34 | 0x3ff << 44
+        os.pwrite(self.fd, struct.pack(
+            "<I", SQ_CMD_SETHALT | SQ_CMD_BROADCAST | on << SQ_CMD_DATA),
+            (self.base + SQ_CMD) * 4 | bank)
+
     def scan(self):
         if self.fd is None:
             return
+        if not self.sqind:
+            return self._scan()
+        try:
+            self._halt(1)
+            self._scan()
+        finally:
+            if self.fd is not None:
+                self._halt(0)
+
+    def _scan(self):
         d = self.dev
         t0 = time.monotonic()
         seen = set()
@@ -683,7 +701,8 @@ class Waves:
                                 pair = self._settle(pos)
                                 if pair:
                                     live = self._one(pair[0], seen)
-                                    if live:
+                                    # Halted, a wave's PC does not move.
+                                    if live and not self.sqind:
                                         self._again(live, pair[1])
                             except OSError as e:
                                 self.err = str(e)
@@ -891,13 +910,7 @@ class Sampler:
         if self.perf:
             self.perf.take()
         self.grbm = Grbm(dev) if not args.no_grbm and not gfx12 else None
-        # gfx12: reading a running wave at all - amdgpu_wave, or SQ_IND
-        # register by register - cut knod's engine on a 9060 XT off from
-        # memory: 98 Mpps fell to 20 and it would not stop.  Only with
-        # --gfx12-waves, to look into that.
-        self.waves = Waves(dev, args.max_waves) \
-            if not args.no_waves and (dev.gfx < 120000 or
-                                      args.gfx12_waves) else None
+        self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
         self.lock = threading.Lock()
         self.stop = False
         if self.grbm and self.grbm.ok:
@@ -911,9 +924,8 @@ class Sampler:
         while not self.stop and self.waves.fd is not None:
             with self.lock:
                 self.waves.scan()
-            # gfx12's register-by-register reads hold up the waves they
-            # read: back to back, knod's engine went from 98 Mpps to 28.
-            time.sleep(0.1 if self.waves.sqind else 0.001)
+            # gfx12's scan halts every wave while it reads: once a second.
+            time.sleep(1.0 if self.waves.sqind else 0.001)
 
     def take(self):
         w = None
@@ -1333,9 +1345,6 @@ def main():
                     help="seconds a window lasts (1)")
     ap.add_argument("--max-waves", type=int,
                     help="wave slots to read per SIMD (all)")
-    ap.add_argument("--gfx12-waves", action="store_true",
-                    help="scan waves on gfx12 too, which knocks a running "
-                         "knod engine off memory (for looking into that)")
     ap.add_argument("--no-waves", action="store_true")
     ap.add_argument("--no-grbm", action="store_true")
     ap.add_argument("--keep-gfxoff", action="store_true",
