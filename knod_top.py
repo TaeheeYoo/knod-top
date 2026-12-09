@@ -905,7 +905,9 @@ class Sampler:
         while not self.stop and self.waves.fd is not None:
             with self.lock:
                 self.waves.scan()
-            time.sleep(0.001)
+            # gfx12's register-by-register reads hold up the waves they
+            # read: back to back, knod's engine went from 98 Mpps to 28.
+            time.sleep(0.1 if self.waves.sqind else 0.001)
 
     def take(self):
         w = None
