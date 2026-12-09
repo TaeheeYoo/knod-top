@@ -65,6 +65,13 @@ DEV_INFO_CU_ACTIVE = 48
 DEV_INFO_CU_BITMAP = 56
 DEV_INFO_NUM_TCC = 252
 
+# gfx12's wave registers, through SQ_IND (GC, BASE_IDX 0): STATUS, then
+# PC, EXEC, HW_ID1, HW_ID2, GPR_ALLOC and IB_STS - those of what amdgpu_wave
+# reads that leave a running wave alone.
+SQ_IND_INDEX, SQ_IND_DATA = 0x1118, 0x1119
+SQ12_STATUS = 0x102
+SQ12_REGS = [0x140, 0x141, 0x27e, 0x27f, 0x117, 0x118, 0x105, 0x107]
+
 # Performance counters: BASE_IDX 1 registers of gc 10.3 and 11.
 # CP_PERFMON_CNTL starts and stops every block's counters;
 # RLC_PERFMON_CLK_CNTL keeps their clock on (gc 10.3), gc 11 overrides its
@@ -587,16 +594,51 @@ class Waves:
         self.dev = dev
         self.err = None
         self.gfx11 = dev.gfx >= 110000
+        # gfx12: amdgpu_wave reads registers that cut a running wave off
+        # from memory; read only these, by SQ_IND through amdgpu_regs.
+        self.sqind = dev.gfx >= 120000
         self.slots = min(dev.max_waves, max_waves or dev.max_waves)
         self.fd = None
         self.reset()
-        if dev.debugfs is None:
+        if dev.debugfs is None or (self.sqind and not dev.gc_bases):
             self.err = "no debugfs for the card"
             return
         try:
-            self.fd = os.open(dev.debugfs + "amdgpu_wave", os.O_RDONLY)
+            if self.sqind:
+                self.base = dev.gc_bases[0]
+                self.fd = os.open(dev.debugfs + "amdgpu_regs", os.O_RDWR)
+            else:
+                self.fd = os.open(dev.debugfs + "amdgpu_wave", os.O_RDONLY)
         except OSError as e:
             self.err = str(e)
+
+    def _sqind(self, se, sa, inst, w, reg):
+        bank = 1 << 62 | se << 24 | sa << 34 | inst << 44
+        os.pwrite(self.fd, struct.pack("<I", w | reg << 16),
+                  (self.base + SQ_IND_INDEX) * 4 | bank)
+        return struct.unpack("<I", os.pread(
+            self.fd, 4, (self.base + SQ_IND_DATA) * 4 | bank))[0]
+
+    def _read(self, pos):
+        """A slot as amdgpu_wave gives it, gfx11's layout (type 3).  On
+        gfx12 made up of the registers read one by one, its IB_STS and
+        wave64 put where gfx11 has them."""
+        if not self.sqind:
+            return os.pread(self.fd, 64, pos)
+        se, sa = pos >> 7 & 0xff, pos >> 15 & 0xff
+        inst, w = pos >> 23 & 0xff, pos >> 31 & 0x3f
+        status = self._sqind(se, sa, inst, w, SQ12_STATUS)
+        if not status >> 16 & 1:
+            return struct.pack("<16I", *([3, 0] + [0] * 14))
+        f = [self._sqind(se, sa, inst, w, r) for r in SQ12_REGS]
+        pclo, pchi, elo, ehi, hw1, hw2, gpr, ib = f
+        # LOAD_CNT, DS_CNT, STORE_CNT as gfx11's VM_CNT, LGKM_CNT, VS_CNT.
+        ib11 = (ib >> 9 & 0x3f) << 10 | (ib >> 3 & 0x3f) << 4 | \
+            (ib >> 24 & 0x3f) << 26
+        ib2 = (status >> 29 & 1) << 11
+        # No barrier bit (12) on gfx12.
+        return struct.pack("<16I", 3, status & ~(1 << 12), pclo, pchi,
+                           elo, ehi, hw1, hw2, gpr, 0, 0, ib11, ib2, 0, 0, 0)
 
     def reset(self):
         d = self.dev
@@ -667,12 +709,12 @@ class Waves:
         running wave read without halting it can come back torn, another
         wave's fields mixed in.  None for no wave, or one that never
         settled."""
-        b = os.pread(self.fd, 64, pos)
+        b = self._read(pos)
         ids = self._ids(b)
         if ids is None:
             return None
         for _ in range(3):
-            b2 = os.pread(self.fd, 64, pos)
+            b2 = self._read(pos)
             ids2 = self._ids(b2)
             if ids2 is None:
                 return None
@@ -841,17 +883,15 @@ class Sampler:
         self.knod = KnodGda(dev)
         if self.knod.ok():
             self.knod.take()
-        # gfx12: reading a running wave through debugfs cuts it off from
-        # memory, and on a 9060 XT knod-top running brought the machine
-        # down; the counters' and GRBM's registers are gfx10.3/11's.  SMU
-        # and knod only, until gfx12 is done properly.
+        # gfx12: the counters' and GRBM's registers are gfx10.3's and
+        # 11's, and with them on a 9060 XT went down.  Waves read their own
+        # way (Waves.sqind).
         gfx12 = dev.gfx >= 120000
         self.perf = Perf(dev) if not gfx12 else None
         if self.perf:
             self.perf.take()
         self.grbm = Grbm(dev) if not args.no_grbm and not gfx12 else None
-        self.waves = Waves(dev, args.max_waves) \
-            if not args.no_waves and not gfx12 else None
+        self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
         self.lock = threading.Lock()
         self.stop = False
         if self.grbm and self.grbm.ok:
