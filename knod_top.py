@@ -74,10 +74,11 @@ SQ_CMD_SETHALT, SQ_CMD_BROADCAST, SQ_CMD_DATA = 1, 1 << 4, 8
 SQ12_STATUS = 0x102
 SQ12_REGS = [0x140, 0x141, 0x27e, 0x27f, 0x117, 0x118, 0x105, 0x107]
 
-# Performance counters: BASE_IDX 1 registers of gc 10.3 and 11.
+# Performance counters: BASE_IDX 1 registers of gc 10.3, 11 and 12.
 # CP_PERFMON_CNTL starts and stops every block's counters;
-# RLC_PERFMON_CLK_CNTL keeps their clock on (gc 10.3), gc 11 overrides its
-# gating instead.
+# RLC_PERFMON_CLK_CNTL keeps their clock on (gc 10.3), gc 11 and 12
+# override its gating instead.  RLC_RLCS_PERFMON_CLK_CNTL_UCODE is gc 11's
+# alone: gc 12 has it at 0x4ed5, and 0x4ed9 is something else there.
 REG_CP_PERFMON_CNTL = 0x3808
 REG_RLC_PERFMON_CLK_CNTL = 0x3ce4
 REG_RLC_CGTT_MGCG_OVERRIDE = 0x4c48
@@ -116,7 +117,10 @@ BLOCKS = {
     "l2": dict(select=[0x3b80, 0x3b82, 0x3b84, 0x3b85],
                counter=[0x3380, 0x3382, 0x3384, 0x3386], inst="tcc",
                names=["hit", "miss", "mem_rd", "mem_wr"],
-               events={10: [42, 43, 96, 83], 11: [42, 43, 96, 83]}),
+               # gc 12: GPUPerfAPI's and rocprofiler's numbers (HIT, MISS,
+               # EA_RDREQ, EA_WRREQ); soc24_enum.h's differ.
+               events={10: [42, 43, 96, 83], 11: [42, 43, 96, 83],
+                       12: [41, 42, 140, 108]}),
     "ea": dict(select=[0x3a00], counter=[0x3260], inst="tcc",
                names=["io"], events={10: [57], 11: [57]}),
     # gc 10.3's SQ_PERFCOUNTERn, gc 11's SQG_PERFCOUNTERn, both per SE.
@@ -126,17 +130,24 @@ BLOCKS = {
                       "wait_inst_any", "insts_valu", "insts_salu",
                       "vmem_cycles"],
                events={10: [4, 26, 3, 37, 28, 64, 60, 120],
-                       11: [4, 24, 3, 35, 26, 62, 58, 106]},
+                       11: [4, 24, 3, 35, 26, 62, 58, 106],
+                       12: [4, 0x18, 3, 0x1b, 0x1a, 0x32, 0x2e, 0x66]},
                gc11=dict(select=[0x39d0 + i for i in range(8)],
-                         counter=[0x31e4 + 2 * i for i in range(8)])),
+                         counter=[0x31e4 + 2 * i for i in range(8)]),
+               # gc 12's SQG has none of the wait or instruction events: the
+               # WGPs' SQs, an even SELECT to each 32-bit LO.
+               gc12=dict(select=[0x39c0 + 2 * i for i in range(8)],
+                         counter=[0x31c0 + 2 * i for i in range(8)],
+                         inst="wgp", wrap32=True)),
 }
 # SQ CS_EN, which a wave takes when it launches: set, and left set on exit,
 # so that waves launched once knod-top has run count.  On gc 11 both the
 # SQG's and the WGPs' SQs', and their CTRL2 VMID_EN for every VMID.
-SQ_CTRL = {10: [0x39e0], 11: [0x39d8, 0x39e0]}
+# On gc 12 CTRL2's FORCE_EN too, as aqlprofile sets it.
+SQ_CTRL = {10: [0x39e0], 11: [0x39d8, 0x39e0], 12: [0x39e0]}
 SQ_CTRL_CS_EN = 1 << 6
-SQ_CTRL2 = {10: [], 11: [0x39da, 0x39e2]}
-SQ_CTRL2_ALL_VMIDS = 0xffff << 1
+SQ_CTRL2 = {10: [], 11: [0x39da, 0x39e2], 12: [0x39e2]}
+SQ_CTRL2_VAL = {11: 0xffff << 1, 12: 1 | 0xffff << 1}
 
 def rd(path, default=None):
     try:
@@ -357,9 +368,13 @@ class Perf:
     def __init__(self, dev):
         self.dev, self.err, self.fd, self.last = dev, None, None, None
         self.saved, self.check = {}, {}
-        self.gen = 11 if dev.gfx >= 110000 else 10
+        self.gen = 12 if dev.gfx >= 120000 else \
+            11 if dev.gfx >= 110000 else 10
         self.blocks = {}
+        self.lock = threading.Lock()
         for name, b in BLOCKS.items():
+            if self.gen not in b["events"]:
+                continue
             b = dict(b, **b.get(f"gc{self.gen}", {}))
             b["events"] = b["events"][self.gen]
             b["where"] = self._instances(b)
@@ -377,13 +392,14 @@ class Perf:
                 self._keep(REG_RLC_CGTT_MGCG_OVERRIDE,
                            self._plain(REG_RLC_CGTT_MGCG_OVERRIDE) |
                            MGCG_OVERRIDE_PERFMON_CLOCK)
-                self._keep(REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE, 1)
+                if self.gen == 11:
+                    self._keep(REG_RLC_RLCS_PERFMON_CLK_CNTL_UCODE, 1)
             self._write(REG_CP_PERFMON_CNTL, PERFMON_STOP)
             self._write(REG_GRBM_SELECT, GRBM_COUNT)
             for reg in SQ_CTRL[self.gen]:
                 self._write(reg, SQ_CTRL_CS_EN)
             for reg in SQ_CTRL2[self.gen]:
-                self._write(reg, SQ_CTRL2_ALL_VMIDS)
+                self._write(reg, SQ_CTRL2_VAL[self.gen])
             for b in self.blocks.values():
                 for reg, ev in zip(b["select"], b["events"]):
                     self._write(reg, ev)
@@ -394,8 +410,40 @@ class Perf:
             for name, b in self.blocks.items():
                 self.check[name + "_select"] = [
                     self._read(r, *b["where"][0]) & 0x3ff for r in b["select"]]
+            self.acc = {}
+            for name, b in self.blocks.items():
+                if b.get("wrap32"):
+                    self.acc[name] = [[0, 0] for _ in b["counter"]
+                                      for _ in b["where"]]
+            if self.acc:
+                self._poll()
+                threading.Thread(target=self._poller, daemon=True).start()
         except OSError as e:
             self.err, self.fd = f"counters: {e}", None
+
+    def _poll(self):
+        """The 32-bit counters into 64-bit totals: [last read, total]."""
+        self._write(REG_CP_PERFMON_CNTL, PERFMON_START | PERFMON_SAMPLE)
+        for name, acc in self.acc.items():
+            b = self.blocks[name]
+            i = 0
+            for reg in b["counter"]:
+                for w in b["where"]:
+                    v = self._read(reg, *w)
+                    acc[i][1] += (v - acc[i][0]) & 0xffffffff
+                    acc[i][0] = v
+                    i += 1
+
+    def _poller(self):
+        # A WGP's wave cycles pass 2^32 in under a second.
+        while self.fd is not None:
+            time.sleep(0.1)
+            try:
+                with self.lock:
+                    if self.fd is not None:
+                        self._poll()
+            except OSError:
+                return
 
     def _instances(self, b):
         """(se, sa, instance) of each instance to read; None broadcasts."""
@@ -405,6 +453,10 @@ class Perf:
         if b["inst"] == "se":
             return [(se, None, None) for se in range(d.num_se)
                     if d.se_present(se)]
+        if b["inst"] == "wgp":
+            return [(se, sa, w << 2) for se in range(d.num_se)
+                    for sa in range(d.sa_per_se) for w in range(d.wgp_per_sa)
+                    if d.present(se, sa, w)]
         out = []
         for se in range(d.num_se):
             for sa in range(d.sa_per_se):
@@ -444,12 +496,21 @@ class Perf:
         self._write(reg, v)
 
     def _counts(self):
-        # The counts reach LO/HI only when sampled.
-        self._write(REG_CP_PERFMON_CNTL, PERFMON_START | PERFMON_SAMPLE)
-        c = {"grbm": self._read64(REG_GRBM_COUNTER)}
-        for name, b in self.blocks.items():
-            c[name] = [sum(self._read64(reg, *w) for w in b["where"])
-                       for reg in b["counter"]]
+        with self.lock:
+            if self.acc:
+                self._poll()
+            # The counts reach LO/HI only when sampled.
+            self._write(REG_CP_PERFMON_CNTL, PERFMON_START | PERFMON_SAMPLE)
+            c = {"grbm": self._read64(REG_GRBM_COUNTER)}
+            for name, b in self.blocks.items():
+                if name in self.acc:
+                    n = len(b["where"])
+                    a = self.acc[name]
+                    c[name] = [sum(a[k * n + j][1] for j in range(n))
+                               for k in range(len(b["counter"]))]
+                    continue
+                c[name] = [sum(self._read64(reg, *w) for w in b["where"])
+                           for reg in b["counter"]]
         return time.monotonic(), c
 
     def take(self):
@@ -515,6 +576,10 @@ class Perf:
     def close(self):
         if self.fd is None:
             return
+        with self.lock:
+            self._close()
+
+    def _close(self):
         try:
             self._write(REG_CP_PERFMON_CNTL, PERFMON_STOP)
             for reg, v in self.saved.items():
@@ -902,14 +967,10 @@ class Sampler:
         self.knod = KnodGda(dev)
         if self.knod.ok():
             self.knod.take()
-        # gfx12: the counters' and GRBM's registers are gfx10.3's and
-        # 11's, and with them on a 9060 XT went down.  Waves read their own
-        # way (Waves.sqind).
-        gfx12 = dev.gfx >= 120000
-        self.perf = Perf(dev) if not gfx12 else None
+        self.perf = Perf(dev)
         if self.perf:
             self.perf.take()
-        self.grbm = Grbm(dev) if not args.no_grbm and not gfx12 else None
+        self.grbm = Grbm(dev) if not args.no_grbm else None
         self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
         self.lock = threading.Lock()
         self.stop = False
