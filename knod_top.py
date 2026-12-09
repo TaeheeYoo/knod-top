@@ -891,7 +891,13 @@ class Sampler:
         if self.perf:
             self.perf.take()
         self.grbm = Grbm(dev) if not args.no_grbm and not gfx12 else None
-        self.waves = Waves(dev, args.max_waves) if not args.no_waves else None
+        # gfx12: reading a running wave at all - amdgpu_wave, or SQ_IND
+        # register by register - cut knod's engine on a 9060 XT off from
+        # memory: 98 Mpps fell to 20 and it would not stop.  Only with
+        # --gfx12-waves, to look into that.
+        self.waves = Waves(dev, args.max_waves) \
+            if not args.no_waves and (dev.gfx < 120000 or
+                                      args.gfx12_waves) else None
         self.lock = threading.Lock()
         self.stop = False
         if self.grbm and self.grbm.ok:
@@ -1327,6 +1333,9 @@ def main():
                     help="seconds a window lasts (1)")
     ap.add_argument("--max-waves", type=int,
                     help="wave slots to read per SIMD (all)")
+    ap.add_argument("--gfx12-waves", action="store_true",
+                    help="scan waves on gfx12 too, which knocks a running "
+                         "knod engine off memory (for looking into that)")
     ap.add_argument("--no-waves", action="store_true")
     ap.add_argument("--no-grbm", action="store_true")
     ap.add_argument("--keep-gfxoff", action="store_true",
